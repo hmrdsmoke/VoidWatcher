@@ -122,6 +122,10 @@ pub struct AppModel {
     /// The minute (0-59) the reminder check last ran, so it runs once a minute
     /// rather than every one-second tick. `None` until the first check.
     last_reminder_minute: Option<i8>,
+    /// The day the old-entry cleanup last ran, so it runs once at startup and
+    /// once more each time the date rolls over, rather than every tick. `None`
+    /// until the first run.
+    last_prune_day: Option<Date>,
     /// Handle to the panel's rectangle tracker, delivered once at startup.
     rectangle_tracker: Option<RectangleTracker<u32>>,
     /// The panel button's true on-screen rectangle, reported by the tracker.
@@ -197,6 +201,7 @@ impl cosmic::Application for AppModel {
             draft_end_steps: 0,
             egg: easter_egg::Trigger::default(),
             last_reminder_minute: None,
+            last_prune_day: None,
             rectangle_tracker: None,
             rectangle: Rectangle::default(),
         };
@@ -357,6 +362,22 @@ impl cosmic::Application for AppModel {
                 // second, and nothing else changes the file but us.
                 if self.store.changed_on_disk() {
                     self.store = Store::load();
+                }
+                // Clear out the to-dos that are over (see `Store::prune`): on
+                // the first tick after startup, then again whenever the date
+                // rolls over while we're running. One date compare a second;
+                // the real work happens once a day.
+                //
+                // This sits BEFORE the reminder check on purpose. A to-do that
+                // came due while the machine was off fires its catch-up
+                // reminder just below, and since today's cleanup has already
+                // had its turn, that entry stays on its day - where you can
+                // still open it - until tomorrow's cleanup, instead of
+                // vanishing the instant it reminds you.
+                let today = self.now.date();
+                if self.last_prune_day != Some(today) {
+                    self.last_prune_day = Some(today);
+                    self.store.prune(today);
                 }
                 // Reminders fire on minute boundaries, so only scan when the
                 // minute changes - not every one-second tick.

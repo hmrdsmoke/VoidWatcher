@@ -26,6 +26,13 @@
 // typed to-do never had: an end date, every-Nth-period intervals, skipped
 // occurrences, and two monthly shapes. All of it is optional on disk, so v1 and
 // v2 files load untouched and a typed to-do still saves exactly as it did.
+//
+// Cleanup: the file used to keep every entry forever, so past days piled up
+// until somebody trashed them by hand. Now an entry that is over clears itself
+// out (see `Store::prune`): a one-off goes the day after its date, once it has
+// reminded you or been ticked off; a repeating entry goes once its last day has
+// passed. Nothing on today or a later day is ever touched, and the file format
+// doesn't change - this only removes things, it adds no keys.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -324,6 +331,23 @@ impl Entry {
     /// that: EXDATE on the start date, one-off on the new one).
     fn shows_on_anchor(&self, anchor: Date) -> bool {
         self.repeat == Repeat::None || !self.exdates.contains(&anchor)
+    }
+
+    /// Whether this entry is over as of `today` and can be cleared out of the
+    /// file (see `Store::prune`). `anchor` is the day it's stored under.
+    ///
+    /// A one-off is spent once its day is behind us AND it has done its job:
+    /// its reminder went out, or it was ticked off. One that's past but has
+    /// done neither is still owed its catch-up reminder (the machine was off
+    /// when it came due), so it stays put until that has fired.
+    ///
+    /// A repeating entry is spent once its last day (`until`) has passed. One
+    /// with no end date never is - there is always a next occurrence.
+    fn is_spent(&self, anchor: Date, today: Date) -> bool {
+        match self.repeat {
+            Repeat::None => anchor < today && (self.done || self.notified),
+            _ => self.until.is_some_and(|until| until < today),
+        }
     }
 }
 
@@ -900,6 +924,61 @@ impl Store {
             }
         }
     }
+
+    /// Clear out everything that is over as of `today`, saving if anything
+    /// changed. Returns how many entries were removed. The app calls this once
+    /// at startup and again each time the date rolls over, so yesterday's list
+    /// empties itself instead of waiting to be trashed by hand.
+    ///
+    /// What goes is decided per entry by `Entry::is_spent`: a one-off from
+    /// before today that already reminded you or was ticked off, and a
+    /// repeating entry whose last day has passed. Today and the future are
+    /// never touched, so today's list still shows what has already fired.
+    ///
+    /// A repeating entry that is still running stays, but sheds its
+    /// `notified_dates` from before today. Those marks only ever answer "did
+    /// TODAY's occurrence already fire?", so the old ones are dead weight - a
+    /// daily to-do would otherwise grow the file by one more date every day,
+    /// forever. `done_dates` are left alone: they are what a past day's
+    /// checkbox reads.
+    ///
+    /// A day whose last entry goes loses its key too (same as `take`), which
+    /// is what clears its dot from the calendar.
+    pub fn prune(&mut self, today: Date) -> usize {
+        let today_key = today.to_string();
+        let mut removed = 0;
+        let mut trimmed = false;
+
+        self.days.retain(|key, entries| {
+            // A key that isn't a date came from a hand-edit. Nothing here
+            // knows what it means, so leave it and its entries alone.
+            let Ok(anchor) = key.parse::<Date>() else {
+                return true;
+            };
+            entries.retain_mut(|entry| {
+                if entry.is_spent(anchor, today) {
+                    removed += 1;
+                    return false;
+                }
+                if entry.repeat != Repeat::None {
+                    // ISO dates sort as text in calendar order, so a plain
+                    // string compare is a date compare.
+                    let before = entry.notified_dates.len();
+                    entry
+                        .notified_dates
+                        .retain(|date| date.as_str() >= today_key.as_str());
+                    trimmed |= entry.notified_dates.len() != before;
+                }
+                true
+            });
+            !entries.is_empty()
+        });
+
+        if removed > 0 || trimmed {
+            self.save();
+        }
+        removed
+    }
 }
 
 /// Whether `now` has reached the reminder moment for an entry due at
@@ -1174,5 +1253,119 @@ mod tests {
         let r = s.import(&[it]);
         assert_eq!(r.added, vec!["Odd rule"]);
         assert_eq!(r.fallback, vec!["Odd rule"]);
+    }
+
+    /// A plain typed one-off with no time, as the day view's Add button makes.
+    fn add(s: &mut Store, date: &str, text: &str) {
+        s.add(d(date), text.into(), None, Repeat::None, None);
+    }
+
+    #[test]
+    fn prune_clears_past_one_offs_that_reminded_or_were_ticked() {
+        let today = d("2026-12-07");
+        let mut s = store();
+        add(&mut s, "2026-12-01", "reminded"); // past, reminder sent  -> goes
+        add(&mut s, "2026-12-02", "ticked"); //   past, ticked off      -> goes
+        add(&mut s, "2026-12-03", "owed"); //     past, neither         -> stays
+        add(&mut s, "2026-12-07", "today"); //    today, reminder sent  -> stays
+        add(&mut s, "2026-12-20", "ahead"); //    future                -> stays
+        s.mark_notified("2026-12-01", 0, "2026-12-01");
+        s.toggle(d("2026-12-02"), 0, d("2026-12-02"));
+        s.mark_notified("2026-12-07", 0, "2026-12-07");
+
+        assert_eq!(s.prune(today), 2);
+        assert!(!s.has_entries(d("2026-12-01")));
+        assert!(!s.has_entries(d("2026-12-02")));
+        assert!(s.has_entries(d("2026-12-03")));
+        assert!(s.has_entries(d("2026-12-07")));
+        assert!(s.has_entries(d("2026-12-20")));
+        // An emptied day loses its key, not just its entries.
+        assert!(!s.days.contains_key("2026-12-01"));
+        assert!(!s.days.contains_key("2026-12-02"));
+        // A second pass the same day finds nothing more to do.
+        assert_eq!(s.prune(today), 0);
+    }
+
+    #[test]
+    fn prune_takes_only_the_spent_entries_of_a_shared_day() {
+        let mut s = store();
+        add(&mut s, "2026-12-01", "reminded");
+        add(&mut s, "2026-12-01", "owed");
+        s.mark_notified("2026-12-01", 0, "2026-12-01");
+        assert_eq!(s.prune(d("2026-12-07")), 1);
+        let left = s.day(d("2026-12-01"));
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].text, "owed");
+    }
+
+    #[test]
+    fn missed_one_off_still_reminds_then_goes_the_next_day() {
+        let mut s = store();
+        add(&mut s, "2026-12-05", "missed"); // the machine was off that day
+        let now = d("2026-12-07")
+            .at(10, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .unwrap();
+
+        // The app's order on a new day: cleanup first, reminders second. The
+        // cleanup has nothing to take - this one hasn't reminded yet.
+        assert_eq!(s.prune(now.date()), 0);
+        let due = s.due_reminders(&now, 30, 540);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].text, "missed");
+        s.mark_notified(&due[0].date, due[0].index, &due[0].occurrence);
+
+        // It has reminded now, and it isn't due twice.
+        assert!(s.due_reminders(&now, 30, 540).is_empty());
+        // Today's cleanup already ran, so it stays on its day for the rest of
+        // today; the next day's cleanup is what takes it.
+        assert!(s.has_entries(d("2026-12-05")));
+        assert_eq!(s.prune(d("2026-12-08")), 1);
+        assert!(!s.has_entries(d("2026-12-05")));
+    }
+
+    #[test]
+    fn prune_drops_finished_series_and_keeps_running_ones() {
+        let today = d("2026-12-07"); // a Monday
+        let mon = d("2026-10-05"); // also a Monday
+        let mut s = store();
+        // Index 0: weekly, last day a month ago - finished.
+        s.add(mon, "Old class".into(), None, Repeat::Weekly, Some(d("2026-11-02")));
+        // Index 1: weekly, last day is today - today's occurrence is still live.
+        s.add(mon, "Last one".into(), None, Repeat::Weekly, Some(today));
+        // Index 2: weekly, never ends.
+        s.add(mon, "Standup".into(), None, Repeat::Weekly, None);
+        // Standup reminded on its last three Mondays and was ticked on one.
+        s.mark_notified("2026-10-05", 2, "2026-11-23");
+        s.mark_notified("2026-10-05", 2, "2026-11-30");
+        s.mark_notified("2026-10-05", 2, "2026-12-07");
+        s.toggle(mon, 2, d("2026-11-30"));
+
+        assert_eq!(s.prune(today), 1);
+        let texts: Vec<String> = s.day(today).into_iter().map(|i| i.text).collect();
+        assert_eq!(texts, vec!["Last one", "Standup"]);
+
+        // Standup is at index 1 now that "Old class" is gone. Its reminder
+        // marks from before today are shed; today's stays, so it can't fire a
+        // second time today; the tick on a past Monday is untouched.
+        let standup = &s.days["2026-10-05"][1];
+        assert_eq!(standup.text, "Standup");
+        assert_eq!(standup.notified_dates, vec!["2026-12-07"]);
+        assert_eq!(standup.done_dates, vec!["2026-11-30"]);
+        assert!(s.day(d("2026-11-30")).iter().any(|i| i.text == "Standup" && i.done));
+
+        // The day after its last day, "Last one" goes too.
+        assert_eq!(s.prune(d("2026-12-08")), 1);
+        assert_eq!(s.days["2026-10-05"].len(), 1);
+    }
+
+    #[test]
+    fn prune_leaves_hand_edited_keys_alone() {
+        let mut s = store();
+        let mut entry = Entry::new("mystery".into(), None, Repeat::None, None);
+        entry.notified = true;
+        s.days.insert("someday".into(), vec![entry]);
+        assert_eq!(s.prune(d("2026-12-07")), 0);
+        assert!(s.days.contains_key("someday"));
     }
 }
