@@ -66,6 +66,12 @@ fn popup_spacing(settings: &Settings) -> Spacing {
     settings.spacing()
 }
 
+/// Where the day-before reminder starts out when it's first switched on:
+/// 6:00 PM, in minutes since midnight. Early enough in the evening to still do
+/// something about tomorrow. Only a starting point - the first press on the
+/// stepper lands here and every press after that moves it.
+const DAY_BEFORE_START: u16 = 18 * 60;
+
 /// Which screen the popup is showing: the month grid, or one day's to-do list.
 /// The popup is a single surface that swaps between them, because an applet
 /// can't put a second real window on screen - the panel is a nested compositor
@@ -164,6 +170,11 @@ pub struct AppModel {
     /// once more each time the date rolls over, rather than every tick. `None`
     /// until the first run.
     last_prune_day: Option<Date>,
+    /// The last day the day-before reminder went out, as far as THIS run of
+    /// the applet knows - so the check is one compare a minute instead of a
+    /// file read. `None` until the first one is due; the copy on disk is what
+    /// survives a restart, and it's looked at then (see `send_day_before`).
+    day_before_sent: Option<Date>,
     /// Handle to the panel's rectangle tracker, delivered once at startup.
     rectangle_tracker: Option<RectangleTracker<u32>>,
     /// The panel button's true on-screen rectangle, reported by the tracker.
@@ -200,6 +211,14 @@ pub enum Message {
     SettingsMinute(i32),
     /// Step the reminder lead by +/-5 minutes (clamped at 0).
     SettingsLead(i32),
+    /// Step the day-before reminder's hour by +/-1 (wraps). If it's switched
+    /// off, the first press switches it on instead.
+    SettingsDayBeforeHour(i32),
+    /// Step the day-before reminder's minute by +/-1 five-minute slot (wraps).
+    /// If it's switched off, the first press switches it on instead.
+    SettingsDayBeforeMinute(i32),
+    /// Switch the day-before reminder off.
+    SettingsDayBeforeOff,
     PrevMonth,
     NextMonth,
     /// Jump the grid back to the current month.
@@ -241,6 +260,7 @@ impl cosmic::Application for AppModel {
             egg: easter_egg::Trigger::default(),
             last_reminder_minute: None,
             last_prune_day: None,
+            day_before_sent: None,
             rectangle_tracker: None,
             rectangle: Rectangle::default(),
         };
@@ -424,11 +444,14 @@ impl cosmic::Application for AppModel {
                     self.store.prune(today);
                 }
                 // Reminders fire on minute boundaries, so only scan when the
-                // minute changes - not every one-second tick.
+                // minute changes - not every one-second tick. The day-before
+                // reminder rides the same once-a-minute check; its time is set
+                // in whole minutes too.
                 let minute = self.now.minute();
                 if self.last_reminder_minute != Some(minute) {
                     self.last_reminder_minute = Some(minute);
                     self.fire_due_reminders();
+                    self.send_day_before();
                 }
             }
             Message::ConfigChanged(config) => {
@@ -479,6 +502,27 @@ impl cosmic::Application for AppModel {
                 let cur = self.settings.reminder_lead_minutes as i32;
                 let next = (cur + dir * 5).clamp(0, 720) as u16;
                 self.set_reminder_lead(next);
+            }
+            // The day-before reminder steps exactly like the day view's time
+            // picker (same helpers), with one difference: from Off, the first
+            // press - either stepper, either direction - switches it on at
+            // `DAY_BEFORE_START` rather than stepping anything.
+            Message::SettingsDayBeforeHour(dir) => {
+                let next = match self.settings.day_before_minute {
+                    Some(at) => day::step_hour(Some(at), dir),
+                    None => Some(DAY_BEFORE_START),
+                };
+                self.set_day_before(next);
+            }
+            Message::SettingsDayBeforeMinute(dir) => {
+                let next = match self.settings.day_before_minute {
+                    Some(at) => day::step_minute(Some(at), dir),
+                    None => Some(DAY_BEFORE_START),
+                };
+                self.set_day_before(next);
+            }
+            Message::SettingsDayBeforeOff => {
+                self.set_day_before(None);
             }
             Message::PrevMonth => {
                 self.visible = month_step(self.visible, -1);
@@ -606,9 +650,20 @@ impl AppModel {
         }
     }
 
+    /// Persist the day-before reminder's time (minutes since midnight), or
+    /// `None` to switch it off.
+    fn set_day_before(&mut self, minute: Option<u16>) {
+        self.settings.day_before_minute = minute;
+        if let Some(config) = crate::settings::Settings::config_handle() {
+            let _ = config.set("day_before_minute", minute);
+        }
+    }
+
     /// The settings screen: a centered "Settings" header with a back button on
     /// the left, then the default reminder time (a two-stepper picker with no
-    /// clear - it's always a time) and the reminder lead (a +/-5 stepper).
+    /// clear - it's always a time), the reminder lead (a +/-5 stepper), and
+    /// the day-before reminder (the two-stepper again, this one with a clear,
+    /// because it can be off).
     fn settings_screen(&self) -> Element<'_, Message> {
         let spacing = popup_spacing(&self.settings);
 
@@ -696,10 +751,74 @@ impl AppModel {
             .spacing(spacing.space_xxs)
             .align_x(Alignment::Center);
 
-        column::with_capacity(3)
+        // Day-before reminder: the same hour/minute two-stepper as the daily
+        // reminder time above, with two differences, because this one can be
+        // off. The label reads "Off" until a press switches it on, and there's
+        // a clear button on the end to switch it back off - live only while
+        // it's on, since there's nothing to clear otherwise. A line of small
+        // print underneath says what it sends; the label alone doesn't.
+        let day_before = self.settings.day_before_minute;
+        let day_before_label = match day_before {
+            Some(at) => day::time_label(Some(at), self.config.military_time),
+            None => "Off".to_owned(),
+        };
+        let mut day_before_clear =
+            button::icon(cosmic::widget::icon::from_name("edit-clear-symbolic").size(14));
+        if day_before.is_some() {
+            day_before_clear = day_before_clear.on_press(Message::SettingsDayBeforeOff);
+        }
+        let day_before_inner = row::with_capacity(6)
+            .push(
+                button::icon(cosmic::widget::icon::from_name("list-remove-symbolic").size(14))
+                    .on_press(Message::SettingsDayBeforeHour(-1)),
+            )
+            .push(
+                button::icon(cosmic::widget::icon::from_name("list-add-symbolic").size(14))
+                    .on_press(Message::SettingsDayBeforeHour(1)),
+            )
+            .push(
+                container(text(day_before_label).size(14))
+                    .width(Length::Fixed(84.0))
+                    .center_x(Length::Fixed(84.0)),
+            )
+            .push(
+                button::icon(cosmic::widget::icon::from_name("list-remove-symbolic").size(14))
+                    .on_press(Message::SettingsDayBeforeMinute(-1)),
+            )
+            .push(
+                button::icon(cosmic::widget::icon::from_name("list-add-symbolic").size(14))
+                    .on_press(Message::SettingsDayBeforeMinute(1)),
+            )
+            .push(day_before_clear)
+            .spacing(spacing.space_xxs)
+            .align_y(Alignment::Center);
+        let day_before_pill = container(
+            container(day_before_inner)
+                .padding([2, 6])
+                .class(pill_class()),
+        )
+        .width(Length::Fill)
+        .center_x(Length::Fill);
+        let day_before_note = text("One notification listing tomorrow's to-dos")
+            .size(13)
+            .class(cosmic::style::Text::Custom(|t| {
+                cosmic::iced::widget::text::Style {
+                    color: Some(t.cosmic().palette.neutral_6.into()),
+                    ..Default::default()
+                }
+            }));
+        let day_before_row = column::with_capacity(3)
+            .push(text("Remind me the day before").size(14))
+            .push(day_before_pill)
+            .push(day_before_note)
+            .spacing(spacing.space_xxs)
+            .align_x(Alignment::Center);
+
+        column::with_capacity(4)
             .push(header)
             .push(time_row)
             .push(lead_row)
+            .push(day_before_row)
             .spacing(spacing.space_m)
             .align_x(Alignment::Center)
             .into()
@@ -722,6 +841,61 @@ impl AppModel {
             crate::notify::send(&due.text, &body);
             self.store
                 .mark_notified(&due.date, due.index, &due.occurrence);
+        }
+    }
+
+    /// Send the day-before reminder if its moment has come: one notification
+    /// listing tomorrow's unchecked to-dos, at the time set in Settings, once
+    /// a day. Called at most once a minute from the tick, right after the
+    /// reminders. It never touches the to-do file, and it replaces nothing -
+    /// each of those to-dos still fires its own reminder tomorrow.
+    fn send_day_before(&mut self) {
+        // Not while the Settings screen is up. That's where the time gets
+        // changed, one press at a time, and a time on its way to 9:00 PM
+        // passes through 6:00 and 7:00 first. If the minute happened to turn
+        // over during those presses, today's reminder would go out early and
+        // the 9:00 one would never come. Waiting costs nothing: the check
+        // runs again every minute, so it goes out within a minute of leaving
+        // Settings if it's due by then.
+        if self.popup.is_some() && matches!(self.screen, Screen::Settings) {
+            return;
+        }
+
+        let today = self.now.date();
+        let minute_of_day = self.now.hour() as u16 * 60 + self.now.minute() as u16;
+        if !self
+            .settings
+            .day_before_due(minute_of_day, self.day_before_sent, today)
+        {
+            return;
+        }
+
+        // Due as far as this run of the applet knows - now ask the note on
+        // disk, which knows more: the panel may have been restarted since
+        // today's went out, or a second copy of this applet (another panel,
+        // another monitor) may have sent it already. One small file read, and
+        // only on the one check a day that gets this far.
+        if crate::settings::day_before_sent() == Some(today) {
+            self.day_before_sent = Some(today);
+            return;
+        }
+
+        // Today's turn is used up from here on, whether or not there turns
+        // out to be anything to say. Otherwise an empty tomorrow would leave
+        // the reminder armed all evening, and the first to-do added for
+        // tomorrow would announce itself a minute after being typed.
+        self.day_before_sent = Some(today);
+        crate::settings::set_day_before_sent(today);
+
+        let Ok(tomorrow) = today.tomorrow() else {
+            return;
+        };
+        if let Some((title, body)) =
+            day::tomorrow_summary(&self.store.day(tomorrow), self.config.military_time)
+        {
+            // Same kind of notification as a to-do's own reminder: it stays
+            // on screen until it's closed (see notify.rs for why).
+            crate::notify::send(&title, &body);
         }
     }
 

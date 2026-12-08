@@ -32,6 +32,12 @@
 // drops the edit. A row that came from an invite edits its text and time
 // only: its repeat and end belong to the organizer, so those two pills show
 // what they are but don't respond.
+//
+// Day-before reminder: one more thing is built from a day's list besides the
+// screen - the text of the "Tomorrow" notification (see `tomorrow_summary`).
+// It lives here because it's the same list, put into words instead of rows,
+// and it uses the same time label the rows do. When it goes out is not this
+// module's business: that's the Settings screen and the app's tick.
 
 use std::sync::LazyLock;
 
@@ -41,7 +47,7 @@ use cosmic::widget::{button, checkbox, column, container, icon, row, text, text_
 use cosmic::Element;
 use jiff::civil::Date;
 
-use crate::store::{Repeat, Store};
+use crate::store::{DayItem, Repeat, Store};
 
 /// Stable id for the "add" box, so the app can focus it when the day opens.
 pub static INPUT_ID: LazyLock<cosmic::widget::Id> =
@@ -158,6 +164,52 @@ pub fn end_label(end: Option<Date>, today: Date) -> String {
             format!("Ends: {when}")
         }
     }
+}
+
+/// How many to-dos the day-before reminder lists by name before it gives up
+/// and says "+ N more". A notification is a glance, not a page: past this the
+/// card gets taller than anyone reads, and the full list is one right-click
+/// away on the calendar.
+const TOMORROW_SHOW: usize = 6;
+
+/// The text of the day-before reminder: (title, body) for one notification
+/// covering `items`, which is tomorrow's list exactly as `Store::day` gives
+/// it. `None` when there's nothing left to do tomorrow - then no notification
+/// goes out at all, rather than one that says "nothing".
+///
+/// Only unchecked to-dos count; something already ticked off for tomorrow
+/// isn't news. The title carries the count ("Tomorrow: 3 to-dos") and the
+/// body is one line per to-do, in the order the day will actually run: the
+/// ones with a time first, earliest first, each led by its time, then the
+/// ones without a time in the order they sit in the list.
+pub fn tomorrow_summary(items: &[DayItem], military: bool) -> Option<(String, String)> {
+    let mut open: Vec<&DayItem> = items.iter().filter(|item| !item.done).collect();
+    if open.is_empty() {
+        return None;
+    }
+    // Timed before untimed, then by the clock. `false` sorts ahead of `true`,
+    // so "has no time" goes last; the sort is stable, so the untimed ones (all
+    // equal as far as this key goes) keep the order they were given in.
+    open.sort_by_key(|item| (item.at_minute.is_none(), item.at_minute));
+
+    let title = match open.len() {
+        1 => "Tomorrow: 1 to-do".to_owned(),
+        count => format!("Tomorrow: {count} to-dos"),
+    };
+
+    let mut lines: Vec<String> = open
+        .iter()
+        .take(TOMORROW_SHOW)
+        .map(|item| match item.at_minute {
+            Some(_) => format!("• {} - {}", time_label(item.at_minute, military), item.text),
+            None => format!("• {}", item.text),
+        })
+        .collect();
+    if open.len() > TOMORROW_SHOW {
+        lines.push(format!("+ {} more", open.len() - TOMORROW_SHOW));
+    }
+
+    Some((title, lines.join("\n")))
 }
 
 /// Build the day view for `date`, reading entries from `store` and showing
@@ -533,4 +585,86 @@ fn entry_row<'a>(
         .spacing(spacing.space_xxs)
         .align_y(Alignment::Center)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One of tomorrow's to-dos, the way the store hands it over.
+    fn item(text: &str, at_minute: Option<u16>, done: bool) -> DayItem {
+        DayItem {
+            text: text.to_owned(),
+            done,
+            at_minute,
+            repeat: Repeat::None,
+            imported: false,
+            until: None,
+            source_date: "2026-12-09".to_owned(),
+            source_index: 0,
+        }
+    }
+
+    #[test]
+    fn tomorrow_summary_is_none_when_nothing_is_left() {
+        assert_eq!(tomorrow_summary(&[], false), None);
+        let all_done = [
+            item("Oil change", Some(7 * 60 + 30), true),
+            item("Trash out", None, true),
+        ];
+        assert_eq!(tomorrow_summary(&all_done, false), None);
+    }
+
+    #[test]
+    fn tomorrow_summary_names_a_single_to_do() {
+        let items = [item("Oil change", None, false)];
+        let (title, body) = tomorrow_summary(&items, false).unwrap();
+        assert_eq!(title, "Tomorrow: 1 to-do");
+        assert_eq!(body, "• Oil change");
+    }
+
+    #[test]
+    fn tomorrow_summary_runs_in_clock_order_with_untimed_last() {
+        let items = [
+            item("Trash out", None, false),
+            item("Pick up parts", Some(14 * 60), false),
+            item("Call the shop", None, false),
+            item("Oil change", Some(7 * 60 + 30), false),
+        ];
+        let (title, body) = tomorrow_summary(&items, false).unwrap();
+        assert_eq!(title, "Tomorrow: 4 to-dos");
+        assert_eq!(
+            body,
+            "• 7:30 AM - Oil change\n• 2:00 PM - Pick up parts\n• Trash out\n• Call the shop"
+        );
+    }
+
+    #[test]
+    fn tomorrow_summary_leaves_out_what_is_already_done() {
+        // Ticked off ahead of time: not listed, and not counted either.
+        let items = [
+            item("Oil change", Some(7 * 60 + 30), true),
+            item("Pick up parts", Some(14 * 60), false),
+        ];
+        let (title, body) = tomorrow_summary(&items, true).unwrap();
+        assert_eq!(title, "Tomorrow: 1 to-do");
+        // `true` = 24-hour clock, same switch the rows follow.
+        assert_eq!(body, "• 14:00 - Pick up parts");
+    }
+
+    #[test]
+    fn tomorrow_summary_stops_listing_after_the_cap() {
+        let total = TOMORROW_SHOW + 3;
+        let items: Vec<DayItem> = (1..=total)
+            .map(|n| item(&format!("Job {n}"), None, false))
+            .collect();
+        let (title, body) = tomorrow_summary(&items, false).unwrap();
+        // The title still counts all of them...
+        assert_eq!(title, format!("Tomorrow: {total} to-dos"));
+        // ...the body names the first few and says how many it left off.
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), TOMORROW_SHOW + 1);
+        assert_eq!(lines[0], "• Job 1");
+        assert_eq!(lines[TOMORROW_SHOW], "+ 3 more");
+    }
 }

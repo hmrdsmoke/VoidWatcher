@@ -18,6 +18,15 @@
 // was ever seen. Asking the notification service not to time it out fixes
 // that: it's still sitting there when you get to the desk. The import's own
 // report (see `send_and_wait`) keeps the short default.
+//
+// The service also reads a notification's BODY as light HTML - bold, italic,
+// links; "body-markup" in the freedesktop notification spec. That matters as
+// soon as a body carries text somebody typed, which the day-before reminder
+// and the import report both do: a "<" in a to-do is taken for the start of a
+// tag, and COSMIC's service drops an unfinished tag together with everything
+// after it. One to-do reading "keep it < 80" would cut the whole list short.
+// So every body goes through `plain` on its way out (see there). The summary
+// line isn't read as HTML and goes out exactly as given.
 
 /// Show a reminder notification, and leave it up until the user closes it.
 /// Fire-and-forget on its own thread: the D-Bus round-trip never blocks the
@@ -47,12 +56,42 @@ fn show(summary: &str, body: &str, stay: bool) {
     notification
         .appname("Void Watcher")
         .summary(summary)
-        .body(body)
+        .body(&plain(body))
         .icon("com.github.hmrdsmoke.void-watcher");
     if stay {
         notification.timeout(notify_rust::Timeout::Never);
     }
     if let Err(e) = notification.show() {
         eprintln!("void-watcher: notification failed: {e}");
+    }
+}
+
+/// A body with nothing left in it that the notification service would take
+/// for HTML (see the note at the top of this file).
+///
+/// Only "<" needs dealing with - it's what opens a tag. It becomes "‹", which
+/// reads the same at a glance and is ordinary text to the service. "&" and
+/// ">" already come through as typed. The textbook fix, writing "&lt;", isn't
+/// an option here: COSMIC's service doesn't turn those back into characters,
+/// it shows them letter for letter.
+fn plain(body: &str) -> String {
+    body.replace('<', "‹")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_leaves_ordinary_text_alone() {
+        let body = "• 7:30 AM - Bread & milk\n• 5 > 3";
+        assert_eq!(plain(body), body);
+    }
+
+    #[test]
+    fn plain_takes_the_tag_opener_out() {
+        // Sent as typed, the service would show "• Keep it " and nothing more.
+        assert_eq!(plain("• Keep it < 80\n• Next one"), "• Keep it ‹ 80\n• Next one");
+        assert!(!plain("Email <someone@example.com> or <b>this</b>").contains('<'));
     }
 }
