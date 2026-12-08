@@ -5,6 +5,7 @@
 // src/app.rs
 // COSMIC panel applet - application model, update loop, and view.
 
+use std::sync::mpsc;
 use std::time::Duration;
 
 use cosmic::app::{Core, Task};
@@ -25,7 +26,7 @@ use cosmic::cosmic_config::ConfigSet;
 use cosmic::cosmic_theme::Spacing;
 use crate::day::{self, DayMessage};
 use crate::easter_egg;
-use crate::store::{Repeat, Store};
+use crate::store::{DueReminder, Repeat, Store};
 
 /// The popup's fixed inner width - the calendar grid's exact width (7 cells +
 /// 6 gaps), shared by every screen so switching views never resizes the popup.
@@ -175,6 +176,14 @@ pub struct AppModel {
     /// file read. `None` until the first one is due; the copy on disk is what
     /// survives a restart, and it's looked at then (see `send_day_before`).
     day_before_sent: Option<Date>,
+    /// The line a clicked reminder reports in on. A click is noticed on the
+    /// notification listener's thread (see `notify::send_clickable`) - not
+    /// here, where the to-do list lives. So each reminder goes out holding a
+    /// copy of `clicked_tx`, a click sends the reminder back through it, and
+    /// the tick empties `clicked_rx` and checks those to-dos off. Everything
+    /// that changes the list still happens in one place.
+    clicked_tx: mpsc::Sender<DueReminder>,
+    clicked_rx: mpsc::Receiver<DueReminder>,
     /// Handle to the panel's rectangle tracker, delivered once at startup.
     rectangle_tracker: Option<RectangleTracker<u32>>,
     /// The panel button's true on-screen rectangle, reported by the tracker.
@@ -242,6 +251,7 @@ impl cosmic::Application for AppModel {
 
     fn init(core: Core, _flags: Self::Flags) -> (Self, Task<Message>) {
         let now = Zoned::now();
+        let (clicked_tx, clicked_rx) = mpsc::channel();
         let app = AppModel {
             core,
             popup: None,
@@ -261,6 +271,8 @@ impl cosmic::Application for AppModel {
             last_reminder_minute: None,
             last_prune_day: None,
             day_before_sent: None,
+            clicked_tx,
+            clicked_rx,
             rectangle_tracker: None,
             rectangle: Rectangle::default(),
         };
@@ -427,17 +439,25 @@ impl cosmic::Application for AppModel {
                 if self.store.changed_on_disk() {
                     self.store = Store::load();
                 }
-                // Clear out the to-dos that are over (see `Store::prune`): on
-                // the first tick after startup, then again whenever the date
-                // rolls over while we're running. One date compare a second;
-                // the real work happens once a day.
-                //
-                // This sits BEFORE the reminder check on purpose. A to-do that
-                // came due while the machine was off fires its catch-up
-                // reminder just below, and since today's cleanup has already
-                // had its turn, that entry stays on its day - where you can
-                // still open it - until tomorrow's cleanup, instead of
-                // vanishing the instant it reminds you.
+                // Check off the to-dos whose reminders were clicked since the
+                // last tick (see `clicked_tx`). At most a second passes
+                // between the click and the tick. `check_off` finds each
+                // to-do again by its text, and quietly does nothing when one
+                // is gone or was already ticked.
+                while let Ok(clicked) = self.clicked_rx.try_recv() {
+                    self.store.check_off(
+                        &clicked.date,
+                        clicked.index,
+                        &clicked.text,
+                        &clicked.occurrence,
+                    );
+                }
+                // Clear out the to-dos that are finished (see `Store::prune`):
+                // on the first tick after startup, then again whenever the
+                // date rolls over while we're running. One date compare a
+                // second; the real work happens once a day. Only a to-do from
+                // a past day that was ticked off is ever cleared - one that
+                // reminded and was never ticked stays right where it is.
                 let today = self.now.date();
                 if self.last_prune_day != Some(today) {
                     self.last_prune_day = Some(today);
@@ -828,6 +848,12 @@ impl AppModel {
     /// arrived, and mark each so it fires exactly once. Called at most once a
     /// minute from the tick; the store decides what's due (see
     /// `Store::due_reminders`), including reminders missed while off.
+    ///
+    /// Each reminder can be clicked to check its to-do off without opening
+    /// the calendar. Its second line says so, because a click doing that is
+    /// not what a notification usually does - nobody should tick a to-do off
+    /// by accident and have it cleared away the next morning. Closing the
+    /// reminder with its X leaves the to-do as it is.
     fn fire_due_reminders(&mut self) {
         for due in self.store.due_reminders(
             &self.now,
@@ -835,10 +861,17 @@ impl AppModel {
             self.settings.default_reminder_minute,
         ) {
             let body = format!(
-                "Due at {}",
+                "Due at {}\nClick to check it off",
                 day::time_label(Some(due.at_minute), self.config.military_time)
             );
-            crate::notify::send(&due.text, &body);
+            // The reminder carries itself back on a click: which day, which
+            // slot, which occurrence and what it said, so the tick can find
+            // the to-do again however long the reminder sat there.
+            let clicked_tx = self.clicked_tx.clone();
+            let clicked = due.clone();
+            crate::notify::send_clickable(&due.text, &body, move || {
+                let _ = clicked_tx.send(clicked);
+            });
             self.store
                 .mark_notified(&due.date, due.index, &due.occurrence);
         }

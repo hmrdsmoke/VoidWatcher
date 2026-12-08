@@ -54,6 +54,10 @@ cosmic = { git = "https://github.com/pop-os/libcosmic", rev = "fc5debccef41cd6bd
 # ── Notifications ────────────────────────────────────────────────────────────
 # Desktop notifications for to-do reminders. Same pin as GhostWhisper.
 notify-rust = { version = "4", default-features = false, features = ["z-with-tokio"] }
+# The D-Bus library notify-rust is built on, named here so the applet can hear
+# a reminder being clicked (see src/notify.rs). It is already in the build with
+# exactly these features, so this line downloads and compiles nothing new.
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
 
 # ── Time ─────────────────────────────────────────────────────────────────────
 

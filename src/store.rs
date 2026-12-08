@@ -30,9 +30,12 @@
 // Cleanup: the file used to keep every entry forever, so past days piled up
 // until somebody trashed them by hand. Now an entry that is over clears itself
 // out (see `Store::prune`): a one-off goes the day after its date, once it has
-// reminded you or been ticked off; a repeating entry goes once its last day has
-// passed. Nothing on today or a later day is ever touched, and the file format
-// doesn't change - this only removes things, it adds no keys.
+// been ticked off; a repeating entry goes once its last day has passed. A
+// one-off that was never ticked stays on its day, reminded or not - ticking
+// is one click on its reminder (see `Store::check_off`), so "not ticked" is
+// taken to mean "not done". Nothing on today or a later day is ever touched,
+// and the file format doesn't change - this only removes things, it adds no
+// keys.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -369,16 +372,22 @@ impl Entry {
     /// Whether this entry is over as of `today` and can be cleared out of the
     /// file (see `Store::prune`). `anchor` is the day it's stored under.
     ///
-    /// A one-off is spent once its day is behind us AND it has done its job:
-    /// its reminder went out, or it was ticked off. One that's past but has
-    /// done neither is still owed its catch-up reminder (the machine was off
-    /// when it came due), so it stays put until that has fired.
+    /// A one-off is spent once its day is behind us AND it was ticked off.
+    /// The tick is the one thing that says "done" - and since a reminder can
+    /// be clicked to tick its to-do (see `Store::check_off`), saying so costs
+    /// one click. Having reminded is NOT enough. A reminder that was closed
+    /// with its X, or never looked at, leaves its to-do on its day until
+    /// somebody ticks it or trashes it. (Before the click existed this also
+    /// took anything that had reminded, done or not, because ticking meant
+    /// opening the calendar and nobody did. That threw away to-dos that were
+    /// still owed.)
     ///
-    /// A repeating entry is spent once its last day (`until`) has passed. One
-    /// with no end date never is - there is always a next occurrence.
+    /// A repeating entry is spent once its last day (`until`) has passed,
+    /// ticked or not - a series is over when its dates run out. One with no
+    /// end date never is - there is always a next occurrence.
     fn is_spent(&self, anchor: Date, today: Date) -> bool {
         match self.repeat {
-            Repeat::None => anchor < today && (self.done || self.notified),
+            Repeat::None => anchor < today && self.done,
             _ => self.until.is_some_and(|until| until < today),
         }
     }
@@ -705,6 +714,49 @@ impl Store {
             }
         }
         self.save();
+    }
+
+    /// Check one occurrence off, for good - what clicking its reminder does.
+    ///
+    /// Not `toggle`, for two reasons. A click must only ever go one way: a
+    /// to-do that was already ticked in the list stays ticked, it doesn't flip
+    /// back. And the reminder may have sat on screen for hours before it was
+    /// clicked, so its to-do is found again rather than trusted to still be at
+    /// `index`: that slot if it still holds the text `was`, otherwise the
+    /// first entry on the anchor day that does. (The slots shift when
+    /// something above is deleted, or cleared out overnight.) A to-do that's
+    /// gone, or was reworded since, isn't found, and nothing happens.
+    ///
+    /// `anchor` and `occurrence` are ISO dates as text, exactly as the
+    /// reminder carried them (see `DueReminder`); the occurrence is the day
+    /// being checked off, which for a repeating to-do leaves every other day
+    /// of it alone. Returns whether anything changed.
+    pub fn check_off(&mut self, anchor: &str, index: usize, was: &str, occurrence: &str) -> bool {
+        let Some(entries) = self.days.get_mut(anchor) else {
+            return false;
+        };
+        let slot = match entries.get(index) {
+            Some(entry) if entry.text == was => index,
+            _ => match entries.iter().position(|entry| entry.text == was) {
+                Some(slot) => slot,
+                None => return false,
+            },
+        };
+        let entry = &mut entries[slot];
+        let changed = match entry.repeat {
+            Repeat::None => !std::mem::replace(&mut entry.done, true),
+            _ => {
+                let already = entry.done_dates.iter().any(|d| d == occurrence);
+                if !already {
+                    entry.done_dates.push(occurrence.to_owned());
+                }
+                !already
+            }
+        };
+        if changed {
+            self.save();
+        }
+        changed
     }
 
     /// Remove one entry by its anchor day and position. For a recurring entry
@@ -1061,13 +1113,14 @@ impl Store {
 
     /// Clear out everything that is over as of `today`, saving if anything
     /// changed. Returns how many entries were removed. The app calls this once
-    /// at startup and again each time the date rolls over, so yesterday's list
-    /// empties itself instead of waiting to be trashed by hand.
+    /// at startup and again each time the date rolls over, so what was done
+    /// yesterday clears itself instead of waiting to be trashed by hand.
     ///
     /// What goes is decided per entry by `Entry::is_spent`: a one-off from
-    /// before today that already reminded you or was ticked off, and a
-    /// repeating entry whose last day has passed. Today and the future are
-    /// never touched, so today's list still shows what has already fired.
+    /// before today that was ticked off, and a repeating entry whose last day
+    /// has passed. A past one-off that was never ticked stays where it is,
+    /// reminded or not. Today and the future are never touched, so today's
+    /// list still shows what has already been ticked.
     ///
     /// A repeating entry that is still running stays, but sheds its
     /// `notified_dates` from before today. Those marks only ever answer "did
@@ -1395,37 +1448,42 @@ mod tests {
     }
 
     #[test]
-    fn prune_clears_past_one_offs_that_reminded_or_were_ticked() {
+    fn prune_clears_past_one_offs_that_were_ticked() {
         let today = d("2026-12-07");
         let mut s = store();
-        add(&mut s, "2026-12-01", "reminded"); // past, reminder sent  -> goes
-        add(&mut s, "2026-12-02", "ticked"); //   past, ticked off      -> goes
-        add(&mut s, "2026-12-03", "owed"); //     past, neither         -> stays
-        add(&mut s, "2026-12-07", "today"); //    today, reminder sent  -> stays
-        add(&mut s, "2026-12-20", "ahead"); //    future                -> stays
+        add(&mut s, "2026-12-01", "reminded"); // past, reminded, not ticked -> stays
+        add(&mut s, "2026-12-02", "ticked"); //   past, ticked off            -> goes
+        add(&mut s, "2026-12-03", "owed"); //     past, neither               -> stays
+        add(&mut s, "2026-12-04", "clicked"); //  past, reminded and ticked   -> goes
+        add(&mut s, "2026-12-07", "today"); //    today, ticked               -> stays
+        add(&mut s, "2026-12-20", "ahead"); //    future                      -> stays
         s.mark_notified("2026-12-01", 0, "2026-12-01");
         s.toggle(d("2026-12-02"), 0, d("2026-12-02"));
-        s.mark_notified("2026-12-07", 0, "2026-12-07");
+        s.mark_notified("2026-12-04", 0, "2026-12-04");
+        s.check_off("2026-12-04", 0, "clicked", "2026-12-04");
+        s.toggle(d("2026-12-07"), 0, d("2026-12-07"));
 
         assert_eq!(s.prune(today), 2);
-        assert!(!s.has_entries(d("2026-12-01")));
+        assert!(s.has_entries(d("2026-12-01")));
         assert!(!s.has_entries(d("2026-12-02")));
         assert!(s.has_entries(d("2026-12-03")));
+        assert!(!s.has_entries(d("2026-12-04")));
         assert!(s.has_entries(d("2026-12-07")));
         assert!(s.has_entries(d("2026-12-20")));
         // An emptied day loses its key, not just its entries.
-        assert!(!s.days.contains_key("2026-12-01"));
         assert!(!s.days.contains_key("2026-12-02"));
+        assert!(!s.days.contains_key("2026-12-04"));
         // A second pass the same day finds nothing more to do.
         assert_eq!(s.prune(today), 0);
     }
 
     #[test]
-    fn prune_takes_only_the_spent_entries_of_a_shared_day() {
+    fn prune_takes_only_the_ticked_entries_of_a_shared_day() {
         let mut s = store();
-        add(&mut s, "2026-12-01", "reminded");
+        add(&mut s, "2026-12-01", "done");
         add(&mut s, "2026-12-01", "owed");
-        s.mark_notified("2026-12-01", 0, "2026-12-01");
+        s.toggle(d("2026-12-01"), 0, d("2026-12-01"));
+        s.mark_notified("2026-12-01", 1, "2026-12-01"); // reminded, never ticked
         assert_eq!(s.prune(d("2026-12-07")), 1);
         let left = s.day(d("2026-12-01"));
         assert_eq!(left.len(), 1);
@@ -1433,7 +1491,7 @@ mod tests {
     }
 
     #[test]
-    fn missed_one_off_still_reminds_then_goes_the_next_day() {
+    fn missed_one_off_reminds_once_and_stays_until_it_is_ticked() {
         let mut s = store();
         add(&mut s, "2026-12-05", "missed"); // the machine was off that day
         let now = d("2026-12-07")
@@ -1441,8 +1499,7 @@ mod tests {
             .to_zoned(jiff::tz::TimeZone::UTC)
             .unwrap();
 
-        // The app's order on a new day: cleanup first, reminders second. The
-        // cleanup has nothing to take - this one hasn't reminded yet.
+        // Nothing for the cleanup to take: it was never ticked.
         assert_eq!(s.prune(now.date()), 0);
         let due = s.due_reminders(&now, 30, 540);
         assert_eq!(due.len(), 1);
@@ -1451,10 +1508,22 @@ mod tests {
 
         // It has reminded now, and it isn't due twice.
         assert!(s.due_reminders(&now, 30, 540).is_empty());
-        // Today's cleanup already ran, so it stays on its day for the rest of
-        // today; the next day's cleanup is what takes it.
+        // Reminding doesn't use it up. Say the reminder was closed with its
+        // X: day after day the to-do is still on its day...
+        assert_eq!(s.prune(d("2026-12-08")), 0);
+        assert_eq!(s.prune(d("2026-12-20")), 0);
         assert!(s.has_entries(d("2026-12-05")));
-        assert_eq!(s.prune(d("2026-12-08")), 1);
+        // ...and still quiet.
+        let later = d("2026-12-20")
+            .at(10, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .unwrap();
+        assert!(s.due_reminders(&later, 30, 540).is_empty());
+
+        // A click on its reminder (or a tick in the list) is what finishes
+        // it, and the next cleanup takes it.
+        assert!(s.check_off(&due[0].date, due[0].index, &due[0].text, &due[0].occurrence));
+        assert_eq!(s.prune(d("2026-12-21")), 1);
         assert!(!s.has_entries(d("2026-12-05")));
     }
 
@@ -1658,5 +1727,64 @@ mod tests {
         let row = &s.day(d("2026-10-02"))[0]; // seen from a later Friday
         assert_eq!(row.until, Some(d("2026-10-23")));
         assert_eq!(Repeat::Weekly.steps_until(fri, row.until), 4);
+    }
+
+    #[test]
+    fn check_off_ticks_a_one_off_and_never_unticks_it() {
+        let mut s = store();
+        add(&mut s, "2026-12-08", "Oil change");
+        assert!(s.check_off("2026-12-08", 0, "Oil change", "2026-12-08"));
+        assert!(s.day(d("2026-12-08"))[0].done);
+        // A second click - or a click on one already ticked in the list -
+        // changes nothing. `toggle` would have flipped it back.
+        assert!(!s.check_off("2026-12-08", 0, "Oil change", "2026-12-08"));
+        assert!(s.day(d("2026-12-08"))[0].done);
+    }
+
+    #[test]
+    fn check_off_ticks_one_day_of_a_repeating_to_do() {
+        let mut s = store();
+        s.add(d("2026-12-01"), "Bins out".into(), None, Repeat::Weekly, None);
+        // The reminder was for the second Tuesday; the entry lives on the first.
+        assert!(s.check_off("2026-12-01", 0, "Bins out", "2026-12-08"));
+        assert!(s.day(d("2026-12-08"))[0].done);
+        assert!(!s.day(d("2026-12-01"))[0].done);
+        assert!(!s.day(d("2026-12-15"))[0].done);
+        assert!(!s.check_off("2026-12-01", 0, "Bins out", "2026-12-08"));
+        assert_eq!(s.days["2026-12-01"][0].done_dates, ["2026-12-08"]);
+    }
+
+    #[test]
+    fn check_off_finds_a_to_do_whose_slot_shifted() {
+        let mut s = store();
+        add(&mut s, "2026-12-08", "First");
+        add(&mut s, "2026-12-08", "Oil change"); // the reminder says slot 1...
+        s.remove(d("2026-12-08"), 0); //            ...but by the click it's slot 0
+        assert!(s.check_off("2026-12-08", 1, "Oil change", "2026-12-08"));
+        assert!(s.day(d("2026-12-08"))[0].done);
+
+        // Shifted the other way: something else now sits in the reminder's
+        // slot. It's left alone, and the right one is still found.
+        let mut s = store();
+        add(&mut s, "2026-12-08", "Oil change");
+        add(&mut s, "2026-12-08", "Trash out");
+        assert!(s.check_off("2026-12-08", 1, "Oil change", "2026-12-08"));
+        let day = s.day(d("2026-12-08"));
+        assert!(day[0].done);
+        assert!(!day[1].done);
+    }
+
+    #[test]
+    fn check_off_does_nothing_when_the_to_do_is_gone() {
+        let mut s = store();
+        add(&mut s, "2026-12-08", "Oil change");
+        // Reworded since the reminder went out: not the same to-do any more.
+        assert!(!s.check_off("2026-12-08", 0, "Oil chnage", "2026-12-08"));
+        // A day with nothing on it (cleared out overnight, say).
+        assert!(!s.check_off("2026-12-07", 0, "Oil change", "2026-12-07"));
+        // Deleted outright.
+        s.remove(d("2026-12-08"), 0);
+        assert!(!s.check_off("2026-12-08", 0, "Oil change", "2026-12-08"));
+        assert!(!s.has_entries(d("2026-12-08")));
     }
 }
