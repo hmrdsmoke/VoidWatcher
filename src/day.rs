@@ -9,7 +9,7 @@
 // a header row ("To Do List" with a back button on the left), a text box to
 // add an item, a picker (a -/+ time stepper, and under it a tap-to-advance
 // repeat pill beside a -/+ "Ends" pill), an Add button, then the day's existing
-// items as checkbox / text / time / glyphs / delete rows. Builds widgets only -
+// items as checkbox / text / time / glyphs / edit / delete rows. Builds widgets only -
 // every edit goes back to the app as a message, which mutates the Store.
 //
 // Recurrence (v2): the picker gained a repeat pill (Once/Daily/Weekly/Yearly)
@@ -24,6 +24,14 @@
 // count, so you see the month and day the recurrence stops. Rows that came
 // from a calendar invite (see ics.rs) show a small envelope glyph: that one
 // follows the organizer's updates.
+//
+// Editing: every row has a pencil beside the trash. Pressing it loads that
+// to-do back into the form at the top - text, time, repeat, end - the pencil
+// lights up to show which row is being changed, and the Add button reads Save.
+// Save changes the to-do in place; pressing the lit pencil again, or Back,
+// drops the edit. A row that came from an invite edits its text and time
+// only: its repeat and end belong to the organizer, so those two pills show
+// what they are but don't respond.
 
 use std::sync::LazyLock;
 
@@ -61,12 +69,29 @@ pub enum DayMessage {
     /// back one (down to no end). Ignored while the repeat is Once.
     EndsUp,
     EndsDown,
-    /// Commit the current draft as a new entry.
+    /// Commit the current draft: as a new entry, or - while a row is being
+    /// edited - as the new contents of that entry.
     Submit,
     /// Toggle the done flag for the occurrence at this row.
     Toggle(usize),
+    /// Start editing the entry backing this row: load it into the form. On
+    /// the row already being edited, drop the edit instead.
+    Edit(usize),
     /// Delete the entry backing this row (whole series if it recurs).
     Delete(usize),
+}
+
+/// What the day view needs to know about an edit in progress. The app owns
+/// the edit; this is just enough to draw it.
+#[derive(Debug, Clone, Copy)]
+pub struct Editing<'a> {
+    /// Which entry is being edited, as the same pair a row carries
+    /// (`DayItem::source_date` / `source_index`), so its row can be marked.
+    pub source_date: &'a str,
+    pub source_index: usize,
+    /// The entry came from an invite, so its repeat and end date aren't ours
+    /// to change: those two pills are drawn but don't respond.
+    pub schedule_locked: bool,
 }
 
 /// Minutes a new time starts at when stepping up from `None`. 9:00 AM.
@@ -139,6 +164,8 @@ pub fn end_label(end: Option<Date>, today: Date) -> String {
 /// `draft` in the add box with `draft_minute` in the time picker,
 /// `draft_repeat` in the repeat pill and `draft_end` in the Ends pill.
 /// `today` decides whether the end date needs its year spelled out.
+/// `editing` is `Some` while one of the rows is being changed: the form then
+/// holds that to-do instead of a new one (see `Editing`).
 pub fn view<'a>(
     date: Date,
     today: Date,
@@ -147,9 +174,12 @@ pub fn view<'a>(
     draft_minute: Option<u16>,
     draft_repeat: Repeat,
     draft_end: Option<Date>,
+    editing: Option<Editing<'a>>,
     military: bool,
     spacing: Spacing,
 ) -> Element<'a, DayMessage> {
+    // An invite's repeat and end are the organizer's (see `Editing`).
+    let schedule_locked = editing.is_some_and(|edit| edit.schedule_locked);
 
     // Header row: back button on the left, "To Do List" centered. Both side
     // slots are the SAME fixed width so the centered title sits dead center in
@@ -224,19 +254,33 @@ pub fn view<'a>(
     // purpose read at a glance; the fixed label width keeps it from resizing as
     // the word changes. The whole pill is one button so tapping anywhere on it
     // advances.
+    //
+    // While an invite's row is being edited the pill is locked: it shows the
+    // invite's rule in muted text and takes no presses, the same greyed-not-
+    // hidden treatment the Ends pill gets.
+    let repeat_text = text(draft_repeat.label()).size(14).class(if schedule_locked {
+        cosmic::style::Text::Custom(|t| cosmic::iced::widget::text::Style {
+            color: Some(t.cosmic().palette.neutral_6.into()),
+            ..Default::default()
+        })
+    } else {
+        cosmic::style::Text::Default
+    });
     let repeat_inner = row::with_capacity(2)
         .push(icon::from_name("media-playlist-repeat-symbolic").size(14))
         .push(
-            container(text(draft_repeat.label()).size(14))
+            container(repeat_text)
                 .width(Length::Fixed(56.0))
                 .center_x(Length::Fixed(56.0)),
         )
         .spacing(spacing.space_xxs)
         .align_y(Alignment::Center);
-    let repeat_pill = button::custom(container(repeat_inner).padding([2, 6]))
+    let mut repeat_pill = button::custom(container(repeat_inner).padding([2, 6]))
         .padding(0)
-        .on_press(DayMessage::CycleRepeat)
         .class(repeat_pill_class());
+    if !schedule_locked {
+        repeat_pill = repeat_pill.on_press(DayMessage::CycleRepeat);
+    }
 
     // Ends pill: a -/+ stepper in the same bordered pill as the time stepper.
     // Greyed out - no presses, muted label - until a repeat is chosen, rather
@@ -244,8 +288,9 @@ pub fn view<'a>(
     // visible before it's usable. Each plus adds one period of the repeat; the
     // label is the date that lands on. Minus is dead at "Never" - nothing to
     // pull back to. The fixed label width keeps the pill from resizing as the
-    // date changes.
-    let ends_enabled = draft_repeat != Repeat::None;
+    // date changes. Locked along with the repeat pill while an invite's row is
+    // being edited.
+    let ends_enabled = draft_repeat != Repeat::None && !schedule_locked;
     let mut ends_minus = button::icon(icon::from_name("list-remove-symbolic").size(14));
     let mut ends_plus = button::icon(icon::from_name("list-add-symbolic").size(14));
     if ends_enabled {
@@ -307,15 +352,18 @@ pub fn view<'a>(
 
     // Add button.
     // Add button: the primary action, so a filled "suggested" (accent) button
-    // rather than flat text. Reads clearly as the thing to press.
-    let add_button = button::suggested("Add")
+    // rather than flat text. Reads clearly as the thing to press. While a row
+    // is being edited it reads "Save" - same button, same press, but it writes
+    // the form back over that to-do instead of adding a new one.
+    let add_button = button::suggested(if editing.is_some() { "Save" } else { "Add" })
         .on_press(DayMessage::Submit)
         .width(Length::Fill);
 
     // The existing items, one row each. `day()` expands recurrence, so this
     // mixes items anchored here with recurring items landing here; each row's
-    // index is its position in this expanded list, which is what Toggle/Delete
-    // carry back (the app maps index -> source entry).
+    // index is its position in this expanded list, which is what Toggle/Edit/
+    // Delete carry back (the app maps index -> source entry). The row being
+    // edited is found the other way round: by the source entry the edit names.
     let items = store.day(date);
     let mut list = column::with_capacity(items.len().max(1)).spacing(spacing.space_xxs);
     if items.is_empty() {
@@ -331,6 +379,9 @@ pub fn view<'a>(
         );
     } else {
         for (index, item) in items.into_iter().enumerate() {
+            let being_edited = editing.is_some_and(|edit| {
+                edit.source_date == item.source_date && edit.source_index == item.source_index
+            });
             list = list.push(entry_row(
                 index,
                 item.text,
@@ -338,6 +389,7 @@ pub fn view<'a>(
                 item.at_minute,
                 item.repeat,
                 item.imported,
+                being_edited,
                 military,
                 spacing,
             ));
@@ -393,13 +445,24 @@ fn repeat_pill_class() -> cosmic::theme::Button {
                 ..Default::default()
             }
         }),
-        disabled: Box::new(|_t| cosmic::widget::button::Style::default()),
+        // Disabled = locked while an invite's row is being edited. It keeps
+        // its outline so it still reads as the same pill, just not a live one.
+        disabled: Box::new(|t| {
+            let cosmic = t.cosmic();
+            cosmic::widget::button::Style {
+                border_radius: cosmic.corner_radii.radius_m.into(),
+                border_width: 1.0,
+                border_color: cosmic.palette.neutral_5.into(),
+                ..Default::default()
+            }
+        }),
     }
 }
 
 /// One entry row: checkbox toggles done, text (with its hour label if any),
 /// an optional repeat glyph for recurring items, an optional envelope glyph
-/// for items that came from an invite, trash deletes.
+/// for items that came from an invite, pencil edits, trash deletes.
+/// `being_edited` lights the pencil on the row the form is currently changing.
 fn entry_row<'a>(
     index: usize,
     label: String,
@@ -407,6 +470,7 @@ fn entry_row<'a>(
     at_minute: Option<u16>,
     repeat: Repeat,
     imported: bool,
+    being_edited: bool,
     military: bool,
     spacing: Spacing,
 ) -> Element<'a, DayMessage> {
@@ -421,10 +485,17 @@ fn entry_row<'a>(
         cosmic::style::Text::Default
     });
 
+    // Pencil: load this to-do back into the form above so it can be changed.
+    // It sits lit ("selected") while this is the row being edited, and
+    // pressing it in that state drops the edit - the app decides which.
+    let edit = button::icon(icon::from_name("edit-symbolic").size(16))
+        .selected(being_edited)
+        .on_press(DayMessage::Edit(index));
+
     let delete = button::icon(icon::from_name("user-trash-symbolic").size(16))
         .on_press(DayMessage::Delete(index));
 
-    let mut r = row::with_capacity(6).push(check).push(text_widget);
+    let mut r = row::with_capacity(7).push(check).push(text_widget);
 
     if at_minute.is_some() {
         r = r.push(
@@ -457,7 +528,8 @@ fn entry_row<'a>(
         );
     }
 
-    r.push(delete)
+    r.push(edit)
+        .push(delete)
         .spacing(spacing.space_xxs)
         .align_y(Alignment::Center)
         .into()

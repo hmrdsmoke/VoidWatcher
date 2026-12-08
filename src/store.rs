@@ -153,6 +153,39 @@ impl Repeat {
         self.nth_occurrence(start, 1, steps + 1)
     }
 
+    /// `end_after` run backwards: how many periods past `start` the end date
+    /// `until` sits. The day view needs this to pick an existing to-do's end
+    /// date back up when you edit it - the Ends pill counts in steps, the file
+    /// stores a date. Counts this rule's occurrences after `start`, up to and
+    /// including `until`, so `end_after(start, steps_until(start, end))` gives
+    /// `end` back for any end date `end_after` produced. 0 for no end date,
+    /// for a one-off, or for an end that comes before the first repeat.
+    pub fn steps_until(self, start: Date, until: Option<Date>) -> u32 {
+        let Some(until) = until else {
+            return 0;
+        };
+        if self == Repeat::None {
+            return 0;
+        }
+        let mut steps = 0u32;
+        let mut date = start;
+        // Same couple-of-centuries bound as `nth_occurrence`, so a far-off end
+        // date can't spin here either.
+        for _ in 0..(200 * 366) {
+            let Ok(next) = date.tomorrow() else {
+                break;
+            };
+            date = next;
+            if date > until {
+                break;
+            }
+            if self.occurs_on(start, date, 1) {
+                steps += 1;
+            }
+        }
+        steps
+    }
+
     /// The date of the `n`th occurrence (1-based) of this rule from `start`,
     /// walking day by day. Used to turn an invite's "COUNT=6" into an end
     /// date. Bounded to a couple of centuries so a rule that never matches
@@ -448,6 +481,9 @@ pub struct DayItem {
     /// Whether the source entry came from an invite (so the row can show an
     /// invite glyph: this one follows the organizer's updates).
     pub imported: bool,
+    /// The last day the source entry's repeat applies, if it has one (so an
+    /// edit can show the end date the to-do already has).
+    pub until: Option<Date>,
     /// ISO key of the day the source entry is stored under.
     pub source_date: String,
     /// Index of the source entry within its stored day.
@@ -462,6 +498,7 @@ impl DayItem {
             at_minute: entry.at_minute,
             repeat: entry.repeat,
             imported: entry.uid.is_some(),
+            until: entry.until,
             source_date: source_date.to_owned(),
             source_index,
         }
@@ -679,6 +716,103 @@ impl Store {
         if self.take(&anchor.to_string(), index).is_some() {
             self.save();
         }
+    }
+
+    /// Change an existing entry in place - what the day view's pencil button
+    /// saves. `anchor` and `index` say which entry: its stored day and its
+    /// position there. Returns whether the change was applied.
+    ///
+    /// `was` is the entry's text as it stood when the edit began. If the entry
+    /// in that slot no longer reads that way, the list shifted underneath the
+    /// edit (a row was deleted, an invite was imported, the daily cleanup ran)
+    /// and writing would land on the wrong to-do - so nothing is changed. An
+    /// edit that goes nowhere is better than one that rewrites a stranger.
+    ///
+    /// `text` and `at_minute` replace the old ones; blank text is refused, the
+    /// same as in `add`. `schedule` is the repeat rule and its last day: `Some`
+    /// replaces both, `None` leaves them exactly as they are - which is what an
+    /// invite's row passes, because its schedule belongs to the organizer.
+    ///
+    /// What carries over: everything not named above (an invite's identity,
+    /// its skipped dates), and the tick - a reworded to-do keeps its checkmark.
+    /// When the repeat changes kind the tick is carried across the two ways it
+    /// is stored: a ticked one-off becomes a series ticked on its first day,
+    /// and a series becomes a one-off that is ticked if its first day was. A
+    /// change of kind also drops what only described the old rule - an "every
+    /// other" interval and any skipped dates.
+    ///
+    /// What resets: the reminder, but only when the time or the repeat
+    /// changed. A to-do moved to a new time should remind you again; one that
+    /// was merely reworded should not.
+    pub fn update(
+        &mut self,
+        anchor: Date,
+        index: usize,
+        was: &str,
+        text: String,
+        at_minute: Option<u16>,
+        schedule: Option<(Repeat, Option<Date>)>,
+    ) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        let key = anchor.to_string();
+        let Some(entry) = self
+            .days
+            .get_mut(&key)
+            .and_then(|entries| entries.get_mut(index))
+        else {
+            return false;
+        };
+        if entry.text != was {
+            return false;
+        }
+
+        let mut remind_again = entry.at_minute != at_minute;
+        entry.text = text.to_owned();
+        entry.at_minute = at_minute;
+
+        if let Some((repeat, until)) = schedule {
+            if repeat != entry.repeat {
+                remind_again = true;
+                match (entry.repeat, repeat) {
+                    // One-off -> series: its one tick becomes a tick on the
+                    // series' first day.
+                    (Repeat::None, _) => {
+                        entry.done_dates = if entry.done {
+                            vec![key.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        entry.done = false;
+                    }
+                    // Series -> one-off: ticked if its first day was.
+                    (_, Repeat::None) => {
+                        entry.done = entry.done_dates.iter().any(|date| date == &key);
+                        entry.done_dates.clear();
+                    }
+                    // One kind of series -> another: the ticks stay as they
+                    // are. A date the new rule never lands on never matches.
+                    _ => {}
+                }
+                entry.repeat = repeat;
+                // "Every other" and the skipped dates described the old rule
+                // (they only ever come from a calendar file); a rule picked
+                // fresh from the pill is every period, no exceptions.
+                entry.interval = 1;
+                entry.exdates.clear();
+            }
+            // A one-off has no last day to keep.
+            entry.until = if repeat == Repeat::None { None } else { until };
+        }
+
+        if remind_again {
+            entry.notified = false;
+            entry.notified_dates.clear();
+        }
+        self.save();
+        true
     }
 
     /// Pull one entry out of the map by key and position, dropping the day's
@@ -1367,5 +1501,162 @@ mod tests {
         s.days.insert("someday".into(), vec![entry]);
         assert_eq!(s.prune(d("2026-12-07")), 0);
         assert!(s.days.contains_key("someday"));
+    }
+
+    #[test]
+    fn update_rewords_and_keeps_the_tick_and_the_reminder() {
+        let day = d("2026-12-08");
+        let mut s = store();
+        add(&mut s, "2026-12-08", "Call the shop");
+        s.toggle(day, 0, day);
+        s.mark_notified("2026-12-08", 0, "2026-12-08");
+
+        let same = Some((Repeat::None, None));
+        assert!(s.update(day, 0, "Call the shop", "  Call the body shop ".into(), None, same));
+        let e = &s.days["2026-12-08"][0];
+        assert_eq!(e.text, "Call the body shop"); // trimmed, like `add`
+        assert!(e.done);
+        assert!(e.notified); // only reworded: no second reminder
+    }
+
+    #[test]
+    fn update_to_a_new_time_reminds_again() {
+        let day = d("2026-12-08");
+        let mut s = store();
+        s.add(day, "Dentist".into(), Some(600), Repeat::None, None);
+        s.mark_notified("2026-12-08", 0, "2026-12-08");
+
+        let same = Some((Repeat::None, None));
+        assert!(s.update(day, 0, "Dentist", "Dentist".into(), Some(840), same));
+        let e = &s.days["2026-12-08"][0];
+        assert_eq!(e.at_minute, Some(840));
+        assert!(!e.notified);
+    }
+
+    #[test]
+    fn update_refuses_a_slot_that_shifted_and_blank_text() {
+        let day = d("2026-12-08");
+        let mut s = store();
+        add(&mut s, "2026-12-08", "first");
+        add(&mut s, "2026-12-08", "second");
+        // Two edits were under way when "first" got deleted. "second" slid
+        // from slot 1 down to slot 0.
+        s.remove(day, 0);
+        // The edit that began on "second" points at slot 1, which is gone.
+        assert!(!s.update(day, 1, "second", "changed".into(), None, None));
+        // The edit that began on "first" points at slot 0, where "second" now
+        // sits - it must not rewrite it.
+        assert!(!s.update(day, 0, "first", "changed".into(), None, None));
+        assert_eq!(s.days["2026-12-08"][0].text, "second");
+        // Blank text is refused, and so is a day with nothing on it.
+        assert!(!s.update(day, 0, "second", "   ".into(), None, None));
+        assert!(!s.update(d("2027-01-01"), 0, "second", "x".into(), None, None));
+        assert_eq!(s.days["2026-12-08"][0].text, "second");
+    }
+
+    #[test]
+    fn update_carries_the_tick_between_a_one_off_and_a_series() {
+        let mon = d("2026-12-07");
+        let mut s = store();
+        add(&mut s, "2026-12-07", "Standup");
+        s.toggle(mon, 0, mon); // ticked while it's a one-off
+        s.mark_notified("2026-12-07", 0, "2026-12-07");
+
+        // One-off -> weekly, ending three Mondays on.
+        let end = Repeat::Weekly.end_after(mon, 3);
+        assert_eq!(end, Some(d("2026-12-28")));
+        assert!(s.update(mon, 0, "Standup", "Standup".into(), None, Some((Repeat::Weekly, end))));
+        {
+            let e = &s.days["2026-12-07"][0];
+            assert_eq!(e.repeat, Repeat::Weekly);
+            assert_eq!(e.until, end);
+            assert!(!e.done);
+            assert_eq!(e.done_dates, vec!["2026-12-07"]);
+            // A new schedule reminds again.
+            assert!(!e.notified && e.notified_dates.is_empty());
+        }
+        assert!(s.day(mon)[0].done); // still ticked on its first day
+        assert!(!s.day(d("2026-12-14"))[0].done); // open on the next one
+        assert!(s.day(d("2027-01-04")).is_empty()); // and over after its end
+
+        // Weekly -> one-off: ticked because its first day was; the end goes.
+        assert!(s.update(mon, 0, "Standup", "Standup".into(), None, Some((Repeat::None, end))));
+        let e = &s.days["2026-12-07"][0];
+        assert_eq!(e.repeat, Repeat::None);
+        assert!(e.done);
+        assert!(e.done_dates.is_empty());
+        assert_eq!(e.until, None);
+    }
+
+    #[test]
+    fn update_leaves_an_invites_schedule_alone() {
+        let mut s = store();
+        let mut it = item(Some("m1"), 4, "2026-10-05", "Sync");
+        it.repeat = Repeat::Weekly;
+        it.interval = 2;
+        it.until = Some(d("2026-12-28"));
+        it.exdates = vec![d("2026-11-02")];
+        s.import(&[it]);
+
+        // An invite's row changes text and time only - no schedule is passed.
+        assert!(s.update(d("2026-10-05"), 0, "Sync", "Sync, room 2".into(), Some(630), None));
+        let e = &s.days["2026-10-05"][0];
+        assert_eq!(e.text, "Sync, room 2");
+        assert_eq!(e.at_minute, Some(630));
+        assert_eq!(e.repeat, Repeat::Weekly);
+        assert_eq!(e.interval, 2);
+        assert_eq!(e.until, Some(d("2026-12-28")));
+        assert_eq!(e.exdates, vec![d("2026-11-02")]);
+        assert_eq!(e.uid.as_deref(), Some("m1"));
+        assert_eq!(e.sequence, 4);
+    }
+
+    #[test]
+    fn update_to_a_new_rule_drops_the_old_rules_extras() {
+        // A repeating item from a calendar file with no UID: not an invite
+        // row, so its schedule can be edited, but it carries an interval and
+        // a skipped date the pills never set.
+        let mut s = store();
+        let mut it = item(None, 0, "2026-10-05", "Bins");
+        it.repeat = Repeat::Weekly;
+        it.interval = 2;
+        it.exdates = vec![d("2026-11-02")];
+        s.import(&[it]);
+        assert_eq!(s.days["2026-10-05"][0].interval, 2);
+
+        // Reworded with no schedule passed: every bit of the rule survives.
+        assert!(s.update(d("2026-10-05"), 0, "Bins", "Bins out".into(), Some(600), None));
+        let e = &s.days["2026-10-05"][0];
+        assert_eq!((e.repeat, e.interval), (Repeat::Weekly, 2));
+        assert_eq!(e.exdates, vec![d("2026-11-02")]);
+
+        // A different rule picked from the pill: every day, no exceptions.
+        assert!(s.update(d("2026-10-05"), 0, "Bins out", "Bins out".into(), Some(600), Some((Repeat::Daily, None))));
+        let e = &s.days["2026-10-05"][0];
+        assert_eq!((e.repeat, e.interval), (Repeat::Daily, 1));
+        assert!(e.exdates.is_empty());
+    }
+
+    #[test]
+    fn steps_until_undoes_end_after() {
+        let fri = d("2026-09-25");
+        for repeat in [Repeat::Daily, Repeat::Weekly, Repeat::Yearly] {
+            for steps in [1u32, 2, 3, 10] {
+                let end = repeat.end_after(fri, steps);
+                assert!(end.is_some());
+                assert_eq!(repeat.steps_until(fri, end), steps, "{repeat:?} x{steps}");
+            }
+            assert_eq!(repeat.steps_until(fri, None), 0);
+        }
+        // A one-off has no steps, and neither does an end that comes before
+        // the first repeat.
+        assert_eq!(Repeat::None.steps_until(fri, Some(d("2027-01-01"))), 0);
+        assert_eq!(Repeat::Weekly.steps_until(fri, Some(d("2026-09-27"))), 0);
+        // What the day view relies on: the row's own end date comes back.
+        let mut s = store();
+        s.add(fri, "Class".into(), None, Repeat::Weekly, Repeat::Weekly.end_after(fri, 4));
+        let row = &s.day(d("2026-10-02"))[0]; // seen from a later Friday
+        assert_eq!(row.until, Some(d("2026-10-23")));
+        assert_eq!(Repeat::Weekly.steps_until(fri, row.until), 4);
     }
 }

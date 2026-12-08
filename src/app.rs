@@ -80,6 +80,40 @@ enum Screen {
     EasterEgg,
 }
 
+/// The to-do being edited in the day view, from the moment its pencil is
+/// pressed until the edit is saved or dropped. While this exists the day
+/// view's form holds that to-do instead of a new one, and Save writes back to
+/// it (see `DayMessage::Edit` and `Store::update`).
+#[derive(Debug, Clone)]
+struct Editing {
+    /// Where the entry is stored: its anchor day and its slot there. For a
+    /// repeating to-do the anchor can be an earlier day than the one on screen.
+    anchor: Date,
+    index: usize,
+    /// The anchor day as the store's key text, which is what a row carries, so
+    /// the view can tell which row is this one without reformatting a date on
+    /// every redraw.
+    key: String,
+    /// The entry's text when the edit began. The store checks it on save, so
+    /// an edit can never land on a different to-do if the list shifted in the
+    /// meantime.
+    was: String,
+    /// The entry's own last day, exactly as stored. This is what the Ends
+    /// pill shows until the schedule is touched (see `schedule_touched`).
+    until: Option<Date>,
+    /// The entry came from an invite, so its repeat and end date are the
+    /// organizer's: the edit changes text and time only.
+    schedule_locked: bool,
+    /// Whether the repeat pill or the Ends pill has been pressed during this
+    /// edit. Until one is, Save leaves the to-do's repeat and end date exactly
+    /// as they are stored - rewording a to-do, or moving its time, never
+    /// rewrites a schedule nobody asked to change. That matters for a rule
+    /// that came out of a calendar file and that the pills can't fully
+    /// express (every other week, say): re-saving it from the pills' view of
+    /// it would quietly simplify it.
+    schedule_touched: bool,
+}
+
 /// The application model stores app-specific state used to describe its
 /// interface and drive its logic.
 pub struct AppModel {
@@ -117,6 +151,10 @@ pub struct AppModel {
     /// switching the repeat (weekly to daily, say) keeps "three taps" meaning
     /// three periods of the new rule. Reset with `draft`.
     draft_end_steps: u32,
+    /// The existing to-do the form is changing, if any. `None` = the form is
+    /// a new to-do, as it always was before rows could be edited. Reset with
+    /// `draft`.
+    editing: Option<Editing>,
     /// Consecutive-tap counter for the hidden origin screen.
     egg: easter_egg::Trigger,
     /// The minute (0-59) the reminder check last ran, so it runs once a minute
@@ -199,6 +237,7 @@ impl cosmic::Application for AppModel {
             draft_minute: None,
             draft_repeat: Repeat::None,
             draft_end_steps: 0,
+            editing: None,
             egg: easter_egg::Trigger::default(),
             last_reminder_minute: None,
             last_prune_day: None,
@@ -259,7 +298,12 @@ impl cosmic::Application for AppModel {
                     &self.draft,
                     self.draft_minute,
                     self.draft_repeat,
-                    self.draft_repeat.end_after(date, self.draft_end_steps),
+                    self.draft_end(date),
+                    self.editing.as_ref().map(|edit| day::Editing {
+                        source_date: &edit.key,
+                        source_index: edit.index,
+                        schedule_locked: edit.schedule_locked,
+                    }),
                     self.config.military_time,
                     popup_spacing(&self.settings),
                 )
@@ -403,10 +447,7 @@ impl cosmic::Application for AppModel {
             Message::OpenDay(date) => {
                 self.visible = date;
                 self.selected = Some(date);
-                self.draft.clear();
-                self.draft_minute = None;
-                self.draft_repeat = Repeat::None;
-                self.draft_end_steps = 0;
+                self.reset_draft();
                 self.screen = Screen::Day(date);
                 return text_input::focus(day::INPUT_ID.clone());
             }
@@ -684,18 +725,58 @@ impl AppModel {
         }
     }
 
+    /// Put the day view's form back to empty: no text, no time, a one-off,
+    /// no end date - and no edit in progress, so the form is a new to-do
+    /// again.
+    fn reset_draft(&mut self) {
+        self.draft.clear();
+        self.draft_minute = None;
+        self.draft_repeat = Repeat::None;
+        self.draft_end_steps = 0;
+        self.editing = None;
+    }
+
+    /// The end date the form currently stands for - what the Ends pill shows
+    /// and what a press of Add/Save stores. `date` is the day on screen.
+    ///
+    /// A new to-do starts on the day on screen, so its periods are counted
+    /// from there. An edit whose schedule hasn't been touched shows the
+    /// to-do's own end date, exactly as stored - and an invite's, which isn't
+    /// ours to move, always does. Once a pill is pressed the edit counts
+    /// periods like a new to-do, but from where the to-do actually starts,
+    /// which for a repeating one can be an earlier day than the one on screen.
+    fn draft_end(&self, date: Date) -> Option<Date> {
+        match &self.editing {
+            Some(edit) if edit.schedule_locked || !edit.schedule_touched => edit.until,
+            Some(edit) => self.draft_repeat.end_after(edit.anchor, self.draft_end_steps),
+            None => self.draft_repeat.end_after(date, self.draft_end_steps),
+        }
+    }
+
+    /// Record that the repeat or Ends pill was pressed, if a to-do is being
+    /// edited (see `Editing::schedule_touched`). Nothing to record otherwise.
+    fn touch_schedule(&mut self) {
+        if let Some(edit) = &mut self.editing {
+            edit.schedule_touched = true;
+        }
+    }
+
     /// Apply a day-view message to the store or navigate back.
     fn update_day(&mut self, message: DayMessage) -> Task<Message> {
         let Screen::Day(date) = self.screen else {
             return Task::none();
         };
+        // An invite's row is being edited: its repeat and end date belong to
+        // the organizer, so presses on those two pills do nothing. The view
+        // already draws them dead; this is the same rule on the receiving end.
+        let schedule_locked = self
+            .editing
+            .as_ref()
+            .is_some_and(|edit| edit.schedule_locked);
         match message {
             DayMessage::Back => {
                 self.screen = Screen::Month;
-                self.draft.clear();
-                self.draft_minute = None;
-                self.draft_repeat = Repeat::None;
-                self.draft_end_steps = 0;
+                self.reset_draft();
             }
             DayMessage::Input(text) => {
                 self.draft = text;
@@ -715,34 +796,70 @@ impl AppModel {
             DayMessage::ClearTime => {
                 self.draft_minute = None;
             }
-            DayMessage::CycleRepeat => {
+            DayMessage::CycleRepeat if !schedule_locked => {
                 self.draft_repeat = self.draft_repeat.next();
                 // Back to a one-off: an end date means nothing, drop it so it
                 // can't ride along onto nothing.
                 if self.draft_repeat == Repeat::None {
                     self.draft_end_steps = 0;
                 }
+                self.touch_schedule();
             }
-            DayMessage::EndsUp => {
+            DayMessage::EndsUp if !schedule_locked => {
                 // Only step where the rule actually lands somewhere; a rule that
-                // never occurs again has nowhere further to go.
+                // never occurs again has nowhere further to go. Periods count
+                // from where the to-do starts (see `draft_end`).
+                let start = self.editing.as_ref().map_or(date, |edit| edit.anchor);
                 let next = self.draft_end_steps + 1;
-                if self.draft_repeat.end_after(date, next).is_some() {
+                if self.draft_repeat.end_after(start, next).is_some() {
                     self.draft_end_steps = next;
+                    self.touch_schedule();
                 }
             }
-            DayMessage::EndsDown => {
+            DayMessage::EndsDown if !schedule_locked => {
                 self.draft_end_steps = self.draft_end_steps.saturating_sub(1);
+                self.touch_schedule();
             }
+            // A locked pill was pressed anyway: nothing to do.
+            DayMessage::CycleRepeat | DayMessage::EndsUp | DayMessage::EndsDown => {}
             DayMessage::Submit => {
                 let at_minute = self.draft_minute;
                 let repeat = self.draft_repeat;
-                let until = repeat.end_after(date, self.draft_end_steps);
-                self.store
-                    .add(date, std::mem::take(&mut self.draft), at_minute, repeat, until);
-                self.draft_minute = None;
-                self.draft_repeat = Repeat::None;
-                self.draft_end_steps = 0;
+                let until = self.draft_end(date);
+                if let Some(edit) = self.editing.take() {
+                    // Saving an edit. With the text box emptied there is
+                    // nothing to save: stay in the edit rather than guess.
+                    if self.draft.trim().is_empty() {
+                        self.editing = Some(edit);
+                        return Task::none();
+                    }
+                    // The repeat and end date are only written when a pill was
+                    // pressed during the edit - and never for an invite, whose
+                    // schedule is the organizer's. Otherwise they stay exactly
+                    // as stored.
+                    let schedule = (edit.schedule_touched && !edit.schedule_locked)
+                        .then_some((repeat, until));
+                    let saved = self.store.update(
+                        edit.anchor,
+                        edit.index,
+                        &edit.was,
+                        self.draft.clone(),
+                        at_minute,
+                        schedule,
+                    );
+                    // Saved: back to an empty form. Not saved means the list
+                    // shifted under the edit and the store refused to write
+                    // over a different to-do (see `Store::update`). The edit
+                    // is over either way, but in that case what was typed
+                    // stays in the form, where it can still be added as new.
+                    if saved {
+                        self.reset_draft();
+                    }
+                } else {
+                    self.store
+                        .add(date, std::mem::take(&mut self.draft), at_minute, repeat, until);
+                    self.reset_draft();
+                }
                 return text_input::focus(day::INPUT_ID.clone());
             }
             // Toggle/Delete carry the row's position in the EXPANDED day list
@@ -758,11 +875,50 @@ impl AppModel {
                     }
                 }
             }
+            DayMessage::Edit(row) => {
+                let Some(item) = self.store.day(date).into_iter().nth(row) else {
+                    return Task::none();
+                };
+                let Ok(anchor) = item.source_date.parse::<Date>() else {
+                    return Task::none();
+                };
+                // The pencil on the row already being edited backs out of the
+                // edit: the form goes back to an empty new to-do.
+                if self.editing.as_ref().is_some_and(|edit| {
+                    edit.key == item.source_date && edit.index == item.source_index
+                }) {
+                    self.reset_draft();
+                    return Task::none();
+                }
+                // Load the to-do into the form. The Ends pill counts in
+                // periods, so the stored end date is turned back into a count.
+                self.draft = item.text.clone();
+                self.draft_minute = item.at_minute;
+                self.draft_repeat = item.repeat;
+                self.draft_end_steps = item.repeat.steps_until(anchor, item.until);
+                self.editing = Some(Editing {
+                    anchor,
+                    index: item.source_index,
+                    key: item.source_date,
+                    was: item.text,
+                    until: item.until,
+                    schedule_locked: item.imported,
+                    schedule_touched: false,
+                });
+                return text_input::focus(day::INPUT_ID.clone());
+            }
             DayMessage::Delete(row) => {
                 if let Some(item) = self.store.day(date).get(row) {
                     if let Ok(anchor) = item.source_date.parse::<Date>() {
                         self.store.remove(anchor, item.source_index);
                     }
+                }
+                // Deleting a row can slide the others into new slots, so an
+                // edit in progress no longer knows where its to-do sits. Drop
+                // it rather than let Save aim at the wrong row. (A new to-do
+                // being typed is left alone, as before.)
+                if self.editing.is_some() {
+                    self.reset_draft();
                 }
             }
         }
