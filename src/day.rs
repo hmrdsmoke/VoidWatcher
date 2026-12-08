@@ -38,6 +38,12 @@
 // It lives here because it's the same list, put into words instead of rows,
 // and it uses the same time label the rows do. When it goes out is not this
 // module's business: that's the Settings screen and the app's tick.
+//
+// The line under the calendar: the same list put into words a second time -
+// one row under the month grid that says what the highlighted day has on it
+// (see `day_line`). The words are built here, next to the reminder's, so the
+// two always read a day the same way; the row itself is drawn by the month
+// screen in app.rs.
 
 use std::sync::LazyLock;
 
@@ -183,14 +189,10 @@ const TOMORROW_SHOW: usize = 6;
 /// ones with a time first, earliest first, each led by its time, then the
 /// ones without a time in the order they sit in the list.
 pub fn tomorrow_summary(items: &[DayItem], military: bool) -> Option<(String, String)> {
-    let mut open: Vec<&DayItem> = items.iter().filter(|item| !item.done).collect();
+    let open = open_in_day_order(items);
     if open.is_empty() {
         return None;
     }
-    // Timed before untimed, then by the clock. `false` sorts ahead of `true`,
-    // so "has no time" goes last; the sort is stable, so the untimed ones (all
-    // equal as far as this key goes) keep the order they were given in.
-    open.sort_by_key(|item| (item.at_minute.is_none(), item.at_minute));
 
     let title = match open.len() {
         1 => "Tomorrow: 1 to-do".to_owned(),
@@ -200,16 +202,105 @@ pub fn tomorrow_summary(items: &[DayItem], military: bool) -> Option<(String, St
     let mut lines: Vec<String> = open
         .iter()
         .take(TOMORROW_SHOW)
-        .map(|item| match item.at_minute {
-            Some(_) => format!("• {} - {}", time_label(item.at_minute, military), item.text),
-            None => format!("• {}", item.text),
-        })
+        .map(|item| format!("• {}", glance_label(item, military)))
         .collect();
     if open.len() > TOMORROW_SHOW {
         lines.push(format!("+ {} more", open.len() - TOMORROW_SHOW));
     }
 
     Some((title, lines.join("\n")))
+}
+
+/// The to-dos in `items` that are still unchecked, in the order the day will
+/// actually run: the ones with a time first, earliest first, then the ones
+/// without a time in the order they sit in the list.
+///
+/// Everything that reads a day out at a glance goes through here - the
+/// day-before reminder and the line under the calendar - so the two can never
+/// disagree about what is left or what comes first.
+fn open_in_day_order(items: &[DayItem]) -> Vec<&DayItem> {
+    let mut open: Vec<&DayItem> = items.iter().filter(|item| !item.done).collect();
+    // Timed before untimed, then by the clock. `false` sorts ahead of `true`,
+    // so "has no time" goes last; the sort is stable, so the untimed ones (all
+    // equal as far as this key goes) keep the order they were given in.
+    open.sort_by_key(|item| (item.at_minute.is_none(), item.at_minute));
+    open
+}
+
+/// One to-do the way a glance reads it: led by its time when it has one
+/// ("7:30 AM - Oil change"), on its own when it doesn't ("Trash out").
+fn glance_label(item: &DayItem, military: bool) -> String {
+    match item.at_minute {
+        Some(_) => format!("{} - {}", time_label(item.at_minute, military), item.text),
+        None => item.text.clone(),
+    }
+}
+
+/// What the line under the month grid says about one day (see `day_line`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DayLine {
+    /// The words on the line.
+    pub text: String,
+    /// Nothing is left to do that day - it is empty, or everything on it is
+    /// checked off - so the view draws the line dimmed rather than letting it
+    /// call for attention.
+    pub quiet: bool,
+}
+
+/// The line under the month grid: what one day has on it. `items` is that
+/// day's list exactly as `Store::day` gives it.
+///
+/// It is one row and stays one row, so it leads with what matters most and
+/// lets the popup's edge cut off whatever doesn't fit (the view ends a cut
+/// line with "…"; the whole list is one right-click on the day away):
+///
+/// - nothing on the day: "No to-dos";
+/// - everything checked off: "1 to-do, checked off" / "3 to-dos, all checked
+///   off" - which is also what explains a day that still shows its dot;
+/// - one left: the to-do itself, led by its time if it has one;
+/// - several left: how many, then each in turn. The count goes first because
+///   it is the part that has to survive when the names don't all fit.
+///
+/// Only unchecked to-dos are named, in the same order the day-before reminder
+/// lists them (see `open_in_day_order`).
+pub fn day_line(items: &[DayItem], military: bool) -> DayLine {
+    if items.is_empty() {
+        return DayLine {
+            text: "No to-dos".to_owned(),
+            quiet: true,
+        };
+    }
+
+    let open: Vec<String> = open_in_day_order(items)
+        .into_iter()
+        .map(|item| on_one_row(&glance_label(item, military)))
+        .collect();
+
+    match open.as_slice() {
+        [] => DayLine {
+            text: match items.len() {
+                1 => "1 to-do, checked off".to_owned(),
+                count => format!("{count} to-dos, all checked off"),
+            },
+            quiet: true,
+        },
+        [only] => DayLine {
+            text: only.clone(),
+            quiet: false,
+        },
+        several => DayLine {
+            text: format!("{} to-dos: {}", several.len(), several.join(" · ")),
+            quiet: false,
+        },
+    }
+}
+
+/// `text` with every run of whitespace - a line break included - squeezed down
+/// to one space. A to-do typed into the day view is always a single line, but
+/// one that came out of a calendar invite can carry a line break in its title,
+/// and the line under the calendar has exactly one row to give it.
+fn on_one_row(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Build the day view for `date`, reading entries from `store` and showing
@@ -666,5 +757,76 @@ mod tests {
         assert_eq!(lines.len(), TOMORROW_SHOW + 1);
         assert_eq!(lines[0], "• Job 1");
         assert_eq!(lines[TOMORROW_SHOW], "+ 3 more");
+    }
+
+    #[test]
+    fn day_line_says_so_when_the_day_is_empty() {
+        let line = day_line(&[], false);
+        assert_eq!(line.text, "No to-dos");
+        assert!(line.quiet);
+    }
+
+    #[test]
+    fn day_line_shows_a_single_to_do_as_itself() {
+        // No count in front of one to-do: the line is just the to-do.
+        let untimed = day_line(&[item("Oil change", None, false)], false);
+        assert_eq!(untimed.text, "Oil change");
+        assert!(!untimed.quiet);
+
+        let timed = [item("Oil change", Some(7 * 60 + 30), false)];
+        assert_eq!(day_line(&timed, false).text, "7:30 AM - Oil change");
+        // `true` = 24-hour clock, same switch the rows follow.
+        assert_eq!(day_line(&timed, true).text, "07:30 - Oil change");
+    }
+
+    #[test]
+    fn day_line_counts_several_and_runs_them_in_clock_order() {
+        let items = [
+            item("Trash out", None, false),
+            item("Pick up parts", Some(14 * 60), false),
+            item("Oil change", Some(7 * 60 + 30), false),
+        ];
+        let line = day_line(&items, false);
+        assert_eq!(
+            line.text,
+            "3 to-dos: 7:30 AM - Oil change · 2:00 PM - Pick up parts · Trash out"
+        );
+        assert!(!line.quiet);
+    }
+
+    #[test]
+    fn day_line_leaves_out_what_is_already_done() {
+        // One of the two is ticked, so only the other is "what you have" -
+        // and being the only one left, it needs no count.
+        let items = [
+            item("Oil change", Some(7 * 60 + 30), true),
+            item("Trash out", None, false),
+        ];
+        let line = day_line(&items, false);
+        assert_eq!(line.text, "Trash out");
+        assert!(!line.quiet);
+    }
+
+    #[test]
+    fn day_line_goes_quiet_when_everything_is_checked_off() {
+        let one = day_line(&[item("Oil change", None, true)], false);
+        assert_eq!(one.text, "1 to-do, checked off");
+        assert!(one.quiet);
+
+        let three = [
+            item("Oil change", Some(7 * 60 + 30), true),
+            item("Trash out", None, true),
+            item("Call the shop", None, true),
+        ];
+        let line = day_line(&three, false);
+        assert_eq!(line.text, "3 to-dos, all checked off");
+        assert!(line.quiet);
+    }
+
+    #[test]
+    fn day_line_keeps_a_title_with_a_line_break_on_one_row() {
+        // An invite's title can carry a line break; the line has one row.
+        let items = [item("Budget review\nRoom 4", Some(9 * 60), false)];
+        assert_eq!(day_line(&items, false).text, "9:00 AM - Budget review Room 4");
     }
 }

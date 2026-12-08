@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use cosmic::app::{Core, Task};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
 use cosmic::iced::{Alignment, Length, Limits, Rectangle, Subscription, window};
 use cosmic::widget::rectangle_tracker::{
     RectangleTracker, RectangleUpdate, rectangle_tracker_subscription,
@@ -37,7 +38,20 @@ const POPUP_WIDTH: f32 = 380.0;
 /// over what that stack needs so nothing clips and the box isn't loose. This is
 /// the height when the system is Compact; taller densities add to it (see
 /// `popup_height`). Nudge this if the calendar clips or leaves empty space.
+///
+/// The day line's row is not part of this figure. It is added on top of it,
+/// the same at every density (see `DAY_LINE_HEIGHT` and `popup_height`).
 const POPUP_HEIGHT_BASE: f32 = 520.0;
+
+/// The height of the row under the month grid that says what the highlighted
+/// day has on it (see `AppModel::day_line`): one line of 14px text with a
+/// little air above and below.
+///
+/// The popup is made exactly this much taller to hold it (see `popup_height`),
+/// so the line costs the calendar nothing: the grid sits where it always sat,
+/// at every density, and the buttons under it move down by this one row.
+/// Change the row's height here and the popup follows.
+const DAY_LINE_HEIGHT: f32 = 24.0;
 
 /// The popup height for the current SYSTEM interface density.
 ///
@@ -51,12 +65,17 @@ const POPUP_HEIGHT_BASE: f32 = 520.0;
 /// the box the extra room that density's inflation needs. Our own gaps stay
 /// tight (see `popup_spacing`); this only grows the outer box to hold the
 /// widgets the system sized.
+///
+/// The day line's row is added after that, the same at every density: it is
+/// plain text at a fixed height, with no padding of its own for the system to
+/// inflate.
 fn popup_height() -> f32 {
-    match cosmic::config::interface_density() {
+    let widgets = match cosmic::config::interface_density() {
         cosmic::cosmic_theme::Density::Compact => POPUP_HEIGHT_BASE,
         cosmic::cosmic_theme::Density::Standard => POPUP_HEIGHT_BASE + 80.0,
         cosmic::cosmic_theme::Density::Spacious => POPUP_HEIGHT_BASE + 180.0,
-    }
+    };
+    widgets + DAY_LINE_HEIGHT
 }
 
 /// The spacing Void Watcher lays out at: our OWN config's density, not the
@@ -601,7 +620,9 @@ impl AppModel {
         }
     }
 
-    /// The month-grid screen: header with month-nav arrows, the grid, a Today button.
+    /// The month-grid screen: header with month-nav arrows, the grid, the line
+    /// that says what the highlighted day has on it, then the Today and
+    /// Settings buttons.
     fn month_screen(&self) -> Element<'_, Message> {
         let spacing = popup_spacing(&self.settings);
         let today = self.now.date();
@@ -637,19 +658,76 @@ impl AppModel {
         // date line follows the selection, not the navigation.
         let month_label = strtime::format("%B %Y", self.visible).unwrap_or_default();
 
-        // Header pinned top, buttons pinned bottom, grid fills the middle. The
-        // month grid is a fixed six rows tall; stacking everything at natural
-        // height pushed the Settings button past the popup's fixed bottom edge.
-        // Letting the grid area flex keeps both buttons on-screen regardless of
-        // the active theme's spacing.
+        // The grid and the line that reads out the highlighted day are one
+        // block: the line sits directly under the grid, touching it, so it
+        // reads as the grid's caption at every density - including the roomy
+        // ones, where the grid floats well clear of the buttons. The pair gets
+        // a column to itself, with no gap of its own, so the outer column
+        // below gains no extra spacing: the only height the line adds is
+        // `DAY_LINE_HEIGHT`.
+        let calendar = column::with_capacity(2)
+            .push(grid)
+            .push(self.day_line(focus))
+            .align_x(Alignment::Center);
+
+        // Header pinned top, buttons pinned bottom, the calendar block fills
+        // the middle. The month grid is a fixed six rows tall; stacking
+        // everything at natural height pushed the Settings button past the
+        // popup's fixed bottom edge. Letting the middle flex keeps both buttons
+        // on-screen regardless of the active theme's spacing.
+        //
+        // The block is centered in that middle the way the grid alone used to
+        // be. Because the popup is exactly `DAY_LINE_HEIGHT` taller than it
+        // was (see `popup_height`), the block has the very same spare room
+        // around it that the grid had by itself - so the grid lands on the
+        // same pixels as before the line existed, and the line takes the row
+        // the popup gained.
         column::with_capacity(5)
             .push(header)
             .push(text(month_label).size(14))
-            .push(container(grid).height(Length::Fill).center_y(Length::Fill))
+            .push(container(calendar).height(Length::Fill).center_y(Length::Fill))
             .push(today_button)
             .push(settings_button)
             .spacing(spacing.space_s)
             .align_x(Alignment::Center)
+            .into()
+    }
+
+    /// The line under the month grid: what `date` has on it. `date` is the
+    /// day the header is showing - the highlighted day, or today when nothing
+    /// is highlighted - so the header names the day and this says what's on it.
+    ///
+    /// Always there and always `DAY_LINE_HEIGHT` tall whatever it says, so
+    /// clicking from an empty day to a busy one never moves the grid or the
+    /// buttons. It never wraps either: a day with more than fits ends in "…",
+    /// and the whole list is one right-click on the day away. The words come
+    /// from `day::day_line`; a day with nothing left to do reads dimmed, in the
+    /// same grey as the weekday headings.
+    fn day_line(&self, date: Date) -> Element<'_, Message> {
+        let line = day::day_line(&self.store.day(date), self.config.military_time);
+
+        let mut words = text(line.text)
+            .size(14)
+            .wrapping(Wrapping::None)
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        if line.quiet {
+            words = words.class(cosmic::style::Text::Custom(|t| {
+                cosmic::iced::widget::text::Style {
+                    color: Some(t.cosmic().palette.neutral_6.into()),
+                    ..Default::default()
+                }
+            }));
+        }
+
+        // The fixed height is what the popup was sized around; `clip` is the
+        // backstop that holds the row to it even if the text ever measured
+        // taller than one line.
+        container(words)
+            .width(Length::Fill)
+            .height(Length::Fixed(DAY_LINE_HEIGHT))
+            .center_x(Length::Fill)
+            .center_y(Length::Fixed(DAY_LINE_HEIGHT))
+            .clip(true)
             .into()
     }
 
