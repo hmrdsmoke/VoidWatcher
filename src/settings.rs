@@ -28,18 +28,25 @@
 //
 // Field names ARE the on-disk keys - don't rename them without a version bump.
 //
-// One thing kept here is NOT a preference: the last day the day-before
-// reminder went out (see `day_before_sent`). Nobody chooses that - the applet
-// writes it down for itself so a restart doesn't send the same reminder twice.
-// COSMIC keeps that kind of note apart from settings, in its state store, and
-// so do we:
+// One thing kept by this module is NOT a preference: the last day the
+// day-before reminder went out (see `day_before_sent`). Nobody chooses that -
+// the applet writes it down for itself so a restart doesn't send the same
+// reminder twice. It's a one-line file beside the to-do list:
 //   settings:  ~/.config/cosmic/com.github.hmrdsmoke.void-watcher/v1/
-//   the note:  ~/.local/state/cosmic/com.github.hmrdsmoke.void-watcher/v1/
+//   the note:  ~/.local/share/void-watcher/day-before-sent
+// COSMIC has a state store meant for exactly this kind of note, and the note
+// is NOT in it on purpose: the store (Flatpak) build couldn't keep it there.
+// The sandbox is let into COSMIC's config folder and nowhere else outside its
+// own, so a note in the state store would be gone after every restart of the
+// applet, and that day's reminder would go out again each time. Our own data
+// folder is ours in every build - it's where the to-do file lives too (in the
+// store build that's ~/.var/app/com.github.hmrdsmoke.void-watcher/data/).
 // Deleting the note is harmless - the worst it costs is one repeated reminder.
 
+use std::path::PathBuf;
+
 use cosmic::cosmic_config::{
-    self, Config, ConfigGet, ConfigSet, CosmicConfigEntry,
-    cosmic_config_derive::CosmicConfigEntry,
+    self, Config, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry,
 };
 use cosmic::cosmic_theme::{Density, Spacing};
 use jiff::civil::Date;
@@ -48,14 +55,9 @@ use serde::{Deserialize, Serialize};
 /// cosmic-config namespace owned by Void Watcher.
 pub const CONFIG_ID: &str = "com.github.hmrdsmoke.void-watcher";
 
-/// Version of our folder in COSMIC's state store. Separate from the settings
-/// version on purpose: the two folders hold different things and change for
-/// different reasons.
-const STATE_VERSION: u64 = 1;
-
-/// The state store's one key: the last day the day-before reminder went out,
-/// written as an ISO date ("2026-12-08").
-const DAY_BEFORE_SENT_KEY: &str = "day_before_sent";
+/// File name of the note that remembers the last day the day-before reminder
+/// went out. All it holds is that day, as an ISO date ("2026-12-08").
+const DAY_BEFORE_SENT_FILE: &str = "day-before-sent";
 
 /// Void Watcher's own density setting, stored in our namespace.
 ///
@@ -187,29 +189,33 @@ impl Settings {
     }
 }
 
-/// Our folder in COSMIC's state store, or `None` if it can't be opened.
-/// Opening it creates the folder, so this is only called once there's
-/// something to look up or write down - an applet that never uses the
-/// day-before reminder never makes one.
-fn state_handle() -> Option<Config> {
-    Config::new_state(CONFIG_ID, STATE_VERSION).ok()
+/// Where the note is kept: `$XDG_DATA_HOME/void-watcher/day-before-sent`
+/// (falling back to `~/.local/share`) - the same folder as the to-do file
+/// (see `store::data_path`). `None` only when there's no home folder to find.
+fn day_before_sent_path() -> Option<PathBuf> {
+    dirs::data_dir().map(|d| d.join("void-watcher").join(DAY_BEFORE_SENT_FILE))
 }
 
 /// The last day the day-before reminder went out, as written down by
 /// `set_day_before_sent`. `None` if it never has - or if the note is missing
 /// or unreadable, which is treated the same: not sent yet.
 pub fn day_before_sent() -> Option<Date> {
-    let day: String = state_handle()?.get(DAY_BEFORE_SENT_KEY).ok()?;
-    day.parse().ok()
+    let note = std::fs::read_to_string(day_before_sent_path()?).ok()?;
+    note.trim().parse().ok()
 }
 
 /// Write down that the day-before reminder went out on `day`. Best effort,
 /// like every other write in this file: if it fails, the worst outcome is the
-/// same reminder again after a restart.
+/// same reminder again after a restart. The folder is made first in case this
+/// is the very first thing written to it (no to-do has ever been saved).
 pub fn set_day_before_sent(day: Date) {
-    if let Some(state) = state_handle() {
-        let _ = state.set(DAY_BEFORE_SENT_KEY, day.to_string());
+    let Some(path) = day_before_sent_path() else {
+        return;
+    };
+    if let Some(folder) = path.parent() {
+        let _ = std::fs::create_dir_all(folder);
     }
+    let _ = std::fs::write(path, day.to_string());
 }
 
 #[cfg(test)]
